@@ -19,15 +19,41 @@ class OAMode(str, Enum):
 
 @dataclass
 class ConsumerProfile:
-    """Industrial C&I Consumer load and demand configuration."""
+    """
+    Industrial C&I Consumer load, flex-dispatch physics, and contract demand configuration.
+
+    Note on default `contract_demand_kva = 6600.0`:
+      With `power_factor = 0.95`, Contract Demand is `6.27 MW` and the `0.85` billing
+      ratchet floor is `5.33 MW`. Since the flat baseline peak is `5.0 MW`, shifting
+      up to ~`0.33 MW` extra flex above `1.0 MW` incurs zero incremental demand charge,
+      while larger peak shifts trigger the `Rs. 475/kVA/month` marginal demand charge
+      tradeoff inside the MILP objective.
+    """
     name: str = "Gujarat 5 MW C&I Plant (Textile / Pharma / Steel)"
     base_load_mw: float = 4.0       # Continuous unshiftable base load (MW)
     flex_load_mw: float = 1.0       # Shiftable process/HVAC/pumping load (MW)
     oa_mode: OAMode = OAMode.EHV_66KV_STANDARD
+    flex_max_mw: float = 2.0        # Maximum instantaneous flexible load (MW)
+    flex_min_on_mw: float = 0.5     # Minimum stable flexible load when ON (MW)
+    min_up_blocks: int = 8          # Minimum continuous ON duration (8 blocks = 2 hours)
+    ramp_mw_per_block: float = 0.5  # Maximum 15-minute ramp rate (MW/block)
+    max_starts_per_day: int = 3     # Maximum daily start/stop cycles for flex equipment
+    contract_demand_kva: float = 6600.0  # Sanctioned DISCOM Contract Demand (kVA)
+    power_factor: float = 0.95      # Plant average power factor for kVA <-> MW conversion
 
     @property
     def total_avg_load_mw(self) -> float:
+        """Returns combined average plant load (MW) = base + flex."""
         return self.base_load_mw + self.flex_load_mw
+
+    @property
+    def contract_demand_mw(self) -> float:
+        """Returns sanctioned Contract Demand in MW (`contract_demand_kva * power_factor / 1000`)."""
+        return (self.contract_demand_kva * self.power_factor) / 1000.0
+
+    def ratchet_floor_mw(self, gerc: "GERCConfig") -> float:
+        """Returns minimum monthly billing demand floor in MW under the DISCOM ratchet."""
+        return gerc.billing_demand_ratchet * self.contract_demand_mw
 
 
 @dataclass
@@ -58,6 +84,20 @@ class GERCConfig:
     cross_subsidy_surcharge: float = 1.7900   # GERC HTP-I CSS (Rs. 1.79/kWh)
     additional_surcharge: float = 1.3600      # GERC Additional Surcharge (Rs. 1.36/kWh)
     sldc_iex_trader_fees: float = 0.0900      # IEX (0.02) + Trader (0.04) + SLDC/NLDC (0.03)
+
+    # 4. Demand Charges, DSM Risk, Market Microstructure & CVaR Risk Parameters (Tier 3)
+    # Approximate HTP-I marginal demand charge slab; verify against the latest GERC tariff order.
+    demand_charge_rs_per_kva_month: float = 475.0
+    billing_demand_ratchet: float = 0.85      # 85% minimum Contract Demand billing ratchet
+    dsm_risk_rs_per_kwh: float = 0.08         # Deviation Settlement Mechanism penalty proxy
+    iex_lot_mw: float = 0.1                   # Minimum IEX collective bid granularity (MW)
+    oa_min_mw: float = 1.0                    # Minimum Open Access scheduling quantum (MW)
+    risk_aversion_lambda: float = 0.5         # CVaR risk-aversion weight in DAM/RTM holdback
+    cvar_beta: float = 0.90                   # CVaR tail confidence level
+    rtm_transaction_risk_rs_kwh: float = 0.10 # Intraday RTM liquidity/slippage risk premium
+    holdback_max_frac: float = 0.5            # Maximum fraction of load held back for RTM
+    rtm_scenario_vol_mult: float = 1.25       # RTM volatility multiplier relative to DA spread
+    spike_threshold_rs_kwh: float = 8.0       # Scarcity spike threshold (Rs./kWh)
 
     def get_discom_variable_tariff(self, hour_float: float) -> float:
         """Returns the effective variable DISCOM energy rate (Rs./kWh) for an hour [0, 24)."""

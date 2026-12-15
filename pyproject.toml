@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gujarat-oa-copilot"
-version = "2.0.0"
-description = "Industry-Grade Electricity Market Intelligence, Causal Multi-Quantile Forecasting & Open Access Bidding Co-Pilot for Gujarat (GERC + IEX DAM/GDAM/RTM)"
+version = "3.0.0"
+description = "Industry-Grade Electricity Market Intelligence, Causal Multi-Quantile Forecasting (OOF + CQR), CVaR Bid Laddering & MILP Open Access Co-Pilot for Gujarat"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -15,8 +15,10 @@ authors = [
 dependencies = [
   "numpy>=1.26.0",
   "pandas>=2.1.0",
+  "scipy>=1.11.0",
   "scikit-learn>=1.4.0",
   "xgboost>=2.0.0",
+  "lightgbm>=4.0.0",
   "torch>=2.1.0",
   "requests>=2.31.0",
   "beautifulsoup4>=4.12.0",

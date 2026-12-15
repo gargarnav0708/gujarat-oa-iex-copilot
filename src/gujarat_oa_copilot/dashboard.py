@@ -173,7 +173,7 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
             <th>Hour</th>
             <th>DISCOM ToU (₹/kWh)</th>
             <th>GERC Breakeven MCP (₹/kWh)</th>
-            <th>AI Pred DAM [P50 / P75]</th>
+            <th>AI Pred DAM [P10 / P50 / P90]</th>
             <th>Actual DAM MCP</th>
             <th>Actual RTM MCP</th>
             <th>Landed OA [DAM / RTM]</th>
@@ -208,7 +208,7 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
       strategyChartInstance = new Chart(ctxS, {{
         type: 'bar',
         data: {{
-          labels: ['100% DISCOM', 'Naive OA Bidding', 'AI Co-Pilot (DAM+RTM)', 'AI Co-Pilot + Load Shift'],
+          labels: ['100% DISCOM', 'Naive OA Bidding', 'AI Ladder + CVaR', 'AI Ladder + MILP Shift'],
           datasets: [{{
             label: 'Monthly Cost (₹ Lakhs)',
             data: [
@@ -284,7 +284,7 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
           <td><strong>${{String(r.Hour).padStart(2, '0')}}:00–${{String(r.Hour+1).padStart(2, '0')}}:00</strong></td>
           <td>₹${{r.DISCOM_Rate.toFixed(2)}}</td>
           <td>₹${{r.Breakeven_MCP.toFixed(2)}}</td>
-          <td>₹${{r.Pred_DAM_P50.toFixed(2)}} / ₹${{r.Pred_DAM_P75.toFixed(2)}}</td>
+          <td>₹${{(r.Pred_DAM_P10 ?? r.Pred_DAM_P50).toFixed(2)}} / ₹${{r.Pred_DAM_P50.toFixed(2)}} / ₹${{(r.Pred_DAM_P90 ?? r.Pred_DAM_P75).toFixed(2)}}</td>
           <td>₹${{r.DAM_MCP.toFixed(2)}}</td>
           <td>₹${{r.RTM_MCP.toFixed(2)}}</td>
           <td>₹${{r.DAM_Landed_Cost.toFixed(2)}} / ₹${{r.RTM_Landed_Cost.toFixed(2)}}</td>

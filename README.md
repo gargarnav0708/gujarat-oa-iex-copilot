@@ -50,7 +50,9 @@ Real IEX electricity trading runs on two distinct causal decision horizons. Mixi
 | [`src/gujarat_oa_copilot/fuel_proxy.py`](src/gujarat_oa_copilot/fuel_proxy.py) | Quarterly GERC FPPPA trajectory (`₹2.55–₹2.95/kWh`) + imported coal & RLNG peaker marginal cost proxy with schema validation (`validate_fuel_schema`). |
 | [`src/gujarat_oa_copilot/forecaster.py`](src/gujarat_oa_copilot/forecaster.py) | Enforces `FORBIDDEN_STAGE_A_FEATURES`, non-crossing quantile rearrangement (`P25 <= P50 <= P75`), walk-forward `TimeSeriesSplit` (`gap=192` / 48h embargo) hyperparameter tuning, and session-aligned Stage B intraday RTM forecasting. |
 | [`src/gujarat_oa_copilot/config.py`](src/gujarat_oa_copilot/config.py) | Official GERC HTP-I tariff (`₹4.45 + ₹2.85 FPPPA`, ToU peak `+₹0.85`, solar `-₹0.45`), compounding losses (`ISTS 3.20%`, `STU 3.35%`, `Wheeling 7.50%`), CSS (`₹1.79`), AS (`₹1.36`), and exact breakeven MCP solver. |
-| [`src/gujarat_oa_copilot/optimizer.py`](src/gujarat_oa_copilot/optimizer.py) | Compares 4 procurement strategies (`100% DISCOM`, `Naive Fixed Cap`, `Causal AI Co-Pilot`, `Causal AI + 1 MW Load Shift`) activating `GDAM_MCP` for Green/Captive OA. |
+| [`src/gujarat_oa_copilot/optimizer.py`](src/gujarat_oa_copilot/optimizer.py) | Compares 4 procurement strategies (`100% DISCOM`, `Naive Fixed Cap`, `AI 3-Step Ladder + CVaR`, `AI 3-Step Ladder + MILP Shift`) activating `GDAM_MCP` for Green/Captive OA and computing monthly demand charges + DSM deviation risk. |
+| [`src/gujarat_oa_copilot/probabilistic.py`](src/gujarat_oa_copilot/probabilistic.py) | Tier 3 probabilistic engine: residual target (`y - RollMedian7d_Block`), expanding-window OOF Level-1 `RidgeLevel1` + `TorchLSTMLevel1` (`Level1Model` adapter protocol), LightGBM 5-quantile regression (`P10..P90`), causal rolling 30-day Split-Conformal CQR (cutoff `D-2`), monotone sorting, and `SpikeRegimeModel` (`> ₹8/kWh` hurdle). |
+| [`src/gujarat_oa_copilot/milp_optimizer.py`](src/gujarat_oa_copilot/milp_optimizer.py) | Discrete 5-scenario CVaR holdback optimizer (verified against Rockafellar-Uryasev LP), 3-step `0.1 MW` IEX bid ladder (`>= 1.0 MW` OA min), and HiGHS `MILPLoadShifter` enforcing daily energy conservation, `min_up_blocks`, ramp rates, max daily starts, Contract Demand cap, 85% billing ratchet, and DSM risk. |
 | [`src/gujarat_oa_copilot/ablation.py`](src/gujarat_oa_copilot/ablation.py) | 3-season CI ablation benchmark (**Winter**, **Summer**, **Monsoon**) gating feature tiers by out-of-sample Pinball Loss and MAE. |
 | [`src/gujarat_oa_copilot/dashboard.py`](src/gujarat_oa_copilot/dashboard.py) | Exports an interactive self-contained Chart.js dashboard (`outputs/gujarat_oa_dashboard.html`) and JSON telemetry (`outputs/gujarat_simulation_results.json`). |
 
@@ -85,6 +87,29 @@ For a **5 MW C&I Plant in Gujarat** (`4 MW` base + `1 MW` flexible shiftable loa
 
 ---
 
+## Tier 3: Probabilistic Forecasting (OOF + CQR + Spike Hurdle) & MILP / CVaR Optimization
+
+### Architecture & Honest Design Notes
+1. **Residual OOF Stacking (`probabilistic.py`):** Predicts deviations from `RollMedian7d_Block` (`d-2..d-8` same-block median) using an expanding-window OOF stacker (`RidgeLevel1` + `TorchLSTMLevel1` with a 2-day embargo) feeding 5-quantile LightGBM (`P10, P25, P50, P75, P90`). *(Note: `pytorch-forecasting` / `neuralforecast` are not installed in this environment, so TFT/N-HiTS are not shipped; `Level1Model` provides the `fit(seq, static, y)` / `predict(seq, static)` protocol adapter hook.)*
+2. **Rolling Split-Conformal CQR & Monotonicity:** Recalibrates `[P25, P75]` (50% target) and `[P10, P90]` (80% target) daily using realized conformity scores from `[D-31d, D-2d]` (strictly causal prior to D-1 11:00 AM), followed by monotone sorting (`enforce_monotone_quantiles`).
+3. **Scarcity Spike Hurdle (`SpikeRegimeModel`):** Binary `LGBMClassifier` (`MCP > ₹8/kWh`) + conditional spike/normal regressors (`Hurdle_Mean = p * E[MCP | spike] + (1 - p) * E[MCP | normal]`).
+4. **CVaR Bid Ladder & HiGHS MILP (`milp_optimizer.py`):**
+   * **CVaR Holdback:** Selects `h* in [0, 0.5]` minimizing `E[cost] + 0.5 * CVaR_0.90(cost)` across 5 midpoint-mass scenarios (`0.175, 0.20, 0.25, 0.20, 0.175`), feeding a 3-step `0.1 MW` bid ladder (`>= 1.0 MW` OA min).
+   * **Daily 96-Block MILP:** Enforces daily energy conservation (`24 MWh` flex), `flex_min_on = 0.5 MW` / `flex_max = 2.0 MW`, `min_up_blocks = 8` (2h), `ramp <= 0.5 MW/15-min` (with boundary & end-of-day continuity), `max_starts <= 3/day`, `0.1 MW` lots, Contract Demand cap (`6600 kVA @ 0.95 PF = 6.27 MW`), `0.85` billing ratchet floor (`5.33 MW`), marginal demand charge (`₹475/kVA/mo`), and DSM deviation risk (`₹0.08/kWh`).
+
+### Measured Tier 3 Performance (`2025-06-01` to `2025-09-29`, `11,612` OOS Blocks)
+* **DAM Calibration & Accuracy:** `Cov50 = 48.1%` (`W = ₹0.95`), `Cov80 = 78.5%` (`W = ₹1.95`), `Crossings = 0`, `P50 MAE = ₹0.686/kWh` (XGB baseline: `₹0.670/kWh`), **Spike Brier = `0.0381`** (vs. climatology `0.1258`), **`AUC = 0.9817`**, **`Hurdle MAE = ₹0.664/kWh`**.
+* **GDAM Calibration & Accuracy:** `Cov50 = 50.0%` (`W = ₹1.06`), `Cov80 = 80.3%` (`W = ₹2.16`), `Crossings = 0`, `P50 MAE = ₹0.700/kWh`, **Spike Brier = `0.0454`** (vs. `0.1296`), **`AUC = 0.9765`**, **`Hurdle MAE = ₹0.680/kWh`**.
+* **Procurement & MILP Results (incl. Monthly Demand Charges & DSM Risk):**
+
+| Mode | Energy Rate (S2 → S3 MILP) | Energy Savings vs. DISCOM | MILP Solved / Starts | Total Monthly Bill (incl. Demand + DSM) |
+| :--- | :---: | :---: | :---: | :---: |
+| **66 kV EHV Standard OA (`DAM`)** | `₹6.60 → ₹6.52/kWh` | `12.70%` (`₹4.15 Cr/yr`) | `120/121` days (`2.33/day`) | `₹264.15 → ₹264.60 L/mo` |
+| **11/33 kV HT Standard OA (`DAM`)** | `₹6.99 → ₹6.93/kWh` | `7.25%` (`₹2.37 Cr/yr`) | `120/121` days (`2.26/day`) | `₹278.03 → ₹278.35 L/mo` |
+| **11/33 kV Green / Captive (`GDAM`)** | `₹4.71 → ₹4.52/kWh` | **`39.56%` (`₹12.94 Cr/yr`)** | `120/121` days (`2.77/day`) | **`₹196.17 → ₹192.92 L/mo`** |
+
+---
+
 ## Repository Structure
 
 ```text
@@ -112,11 +137,14 @@ gujarat-oa-iex-copilot/
 │   ├── data_loader.py                       # Continuous 15-minute calendar grid loader
 │   ├── forecaster.py                        # Stage A/B causal multi-quantile XGBoost forecaster
 │   ├── fuel_proxy.py                        # FPPPA, coal & RLNG peaker marginal cost proxy
-│   ├── optimizer.py                         # 4-strategy OA bidding & load-shifting simulator
+│   ├── milp_optimizer.py                    # CVaR holdback LP/grid, 3-step ladder & HiGHS MILP shifter
+│   ├── optimizer.py                         # 4-strategy OA bidding & MILP load-shifting simulator
+│   ├── probabilistic.py                     # OOF Ridge+LSTM stacker, LightGBM quantiles, CQR & spike hurdle
 │   ├── scrapers.py                          # Grid-India & IEX W2 ACP scrapers + schema contracts
 │   └── weather.py                           # Multi-node NWP (Previous Runs API) & physics features
 └── tests/
-    └── test_copilot.py                      # 15 unit, zero-lookahead, contract & ablation tests
+    ├── test_copilot.py                      # 15 Tier 1/2 unit, zero-lookahead, contract & ablation tests
+    └── test_tier3.py                        # 10 Tier 3 CQR calibration, OOF leakage, CVaR & MILP tests
 ```
 
 ---
@@ -147,9 +175,8 @@ python3 run_demo.py --ablate --tune --tune-trials 10 --output-dir outputs
 python3 -m unittest discover -s tests -v
 ```
 
-The test suite verifies:
-* **Zero-Lookahead Guarantee:** Shuffling and poisoning future rows (`t+1 ... t+96`) across the full Tier 1 + Tier 2 pipeline leaves Stage A & Stage B predictions at `t` bit-for-bit identical.
-* **Time-Grid Continuity:** Confirms `load_iex_dataset()` produces a strictly continuous 15-minute `Timestamp` grid and raises `ValueError` on gapped DataFrames.
-* **Stage A / Stage B Contracts:** Enforces that `DAM_MCP`, `GDAM_MCP`, `W2_ACP`, and intraday lags are excluded from Stage A, while Stage B aligns intraday lags to IEX's 48 two-block RTM sessions.
-* **Scraper Schema & Freshness Contracts:** Tests `MW → GW` and `₹/MWh → ₹/kWh` auto-normalization, physical bounds rejection, staleness rejection, and safe fallback triggers.
-* **GERC Regulatory & Green OA Identities:** Verifies exact breakeven parity, `Rate_AI <= DISCOM_Rate`, `GDAM_MCP` routing for Green OA, and non-crossing quantiles (`P25 <= P50 <= P75`).
+The test suite (`25` tests total) verifies:
+* **Zero-Lookahead Guarantee:** Shuffling and poisoning future rows (`t+1 ... t+96`) across the full pipeline leaves Stage A & Stage B predictions at `t` bit-for-bit identical; OOF stacker and rolling CQR (`<= D-2`) are strictly causal.
+* **Quantile Calibration, Sharpness & Monotonicity:** Verifies `[P25, P75]` (`50% ± 5%`) and `[P10, P90]` (`80% ± 5%`) empirical coverage across rolling windows, sharpness vs. unconditional intervals, and zero quantile crossings.
+* **CVaR LP & MILP Physics:** Validates grid CVaR against Rockafellar-Uryasev `linprog`, 0.1 MW lot sizes, daily energy conservation, min-up contiguity, ramp limits, Contract Demand caps, and infeasible fallback handling.
+* **Time-Grid Continuity & Scraper Contracts:** Confirms continuous 15-minute reindexing, Stage A/B feature contracts, `MW → GW` / `₹/MWh → ₹/kWh` normalization, and GERC/GDAM regulatory identities.

@@ -170,6 +170,8 @@ class IEXPriceForecaster:
         "RTM_Minus_DAM_Lag6",
     ]
 
+    SEQ_LAG_DAYS = list(range(2, 9))
+
     DEFAULT_PARAMS = {
         "n_estimators": 225,
         "max_depth": 6,
@@ -309,6 +311,15 @@ class IEXPriceForecaster:
             data["GDAM_MCP_Roll7d_Block"] = data.groupby("Block_Index")["GDAM_MCP"].transform(
                 lambda x: x.shift(2).rolling(7, min_periods=3).mean()
             )
+
+        # Causal residual median baseline (days d-2..d-8) & 7-day sequence lags for Tier 3 OOF LSTM
+        seq_targets = ["DAM_MCP"] + (["GDAM_MCP"] if has_gdam else [])
+        for target_col in seq_targets:
+            data[f"{target_col}_RollMedian7d_Block"] = data.groupby("Block_Index")[target_col].transform(
+                lambda x: x.shift(2).rolling(7, min_periods=3).median()
+            )
+            for k in cls.SEQ_LAG_DAYS:
+                data[f"{target_col}_SeqLag{k}d"] = data[target_col].shift(96 * k)
 
         # Stage B only: 24h-lagged same-block rolling RTM + session-aligned intraday RTM lags
         # IEX RTM runs 48 two-block sessions: (1,2), (3,4), ..., (95,96).
@@ -604,9 +615,14 @@ class IEXPriceForecaster:
         feature_override: List[str] | None = None,
         tune: bool = False,
         n_trials: int = 10,
+        probabilistic: bool = False,
+        prob_params: Dict[str, Any] | None = None,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         """
         End-to-end training and out-of-sample evaluation for Stage A & Stage B forecasters.
+        When `probabilistic=True`, fits Tier 3 `ProbabilisticQuantileForecaster`
+        (OOF Ridge+LSTM residual stack + LightGBM 5-quantiles + rolling CQR + spike hurdle)
+        for DAM and GDAM, preserving XGBoost baselines in `Pred_*_XGB_P*`.
         """
         train_df, test_df, cv_pinball_loss = self.fit(
             df,
@@ -620,6 +636,43 @@ class IEXPriceForecaster:
 
         test_df = self.predict_stage_a(test_df)
         test_df = self.predict_stage_b(test_df)
+
+        xgb_dam_mae = float(mean_absolute_error(test_df["DAM_MCP"], test_df["Pred_DAM_P50"]))
+        tier3_metrics: Dict[str, Any] | None = None
+
+        if probabilistic:
+            from .probabilistic import ProbabilisticQuantileForecaster
+
+            for lbl in ["P25", "P50", "P75"]:
+                test_df[f"Pred_DAM_XGB_{lbl}"] = test_df[f"Pred_DAM_{lbl}"]
+                if self.has_gdam:
+                    test_df[f"Pred_GDAM_XGB_{lbl}"] = test_df[f"Pred_GDAM_{lbl}"]
+
+            pp = dict(prob_params or {})
+            dam_prob = ProbabilisticQuantileForecaster(
+                target="DAM_MCP",
+                prefix="DAM",
+                baseline_col="DAM_MCP_RollMedian7d_Block",
+                **pp,
+            )
+            dam_prob.fit(train_df, self.active_stage_a_features)
+            dam_preds = dam_prob.predict(test_df, y_true=test_df["DAM_MCP"], rolling=True)
+            for col in dam_preds.columns:
+                test_df[col] = dam_preds[col].to_numpy()
+            tier3_metrics = {"DAM": dam_prob.evaluate(test_df["DAM_MCP"], dam_preds)}
+
+            if self.has_gdam:
+                gdam_prob = ProbabilisticQuantileForecaster(
+                    target="GDAM_MCP",
+                    prefix="GDAM",
+                    baseline_col="GDAM_MCP_RollMedian7d_Block",
+                    **pp,
+                )
+                gdam_prob.fit(train_df, self.active_stage_a_features)
+                gdam_preds = gdam_prob.predict(test_df, y_true=test_df["GDAM_MCP"], rolling=True)
+                for col in gdam_preds.columns:
+                    test_df[col] = gdam_preds[col].to_numpy()
+                tier3_metrics["GDAM"] = gdam_prob.evaluate(test_df["GDAM_MCP"], gdam_preds)
 
         dam_mae = mean_absolute_error(test_df["DAM_MCP"], test_df["Pred_DAM_P50"])
         dam_rmse = root_mean_squared_error(test_df["DAM_MCP"], test_df["Pred_DAM_P50"])
@@ -660,9 +713,11 @@ class IEXPriceForecaster:
             "num_stage_a_features": len(self.active_stage_a_features),
             "num_stage_b_rtm_features": len(self.active_stage_b_rtm_features),
             "gdam_model_trained": self.has_gdam,
+            "probabilistic_enabled": probabilistic,
             "hyperparameters_tuned": tune,
             "best_hyperparameters": self.best_params,
             "cv_pinball_loss_p50": round(float(cv_pinball_loss), 4) if cv_pinball_loss is not None else None,
+            "xgb_dam_mae_rs_kwh": round(xgb_dam_mae, 3),
             "dam_mae_rs_kwh": round(float(dam_mae), 3),
             "dam_rmse_rs_kwh": round(float(dam_rmse), 3),
             "gdam_mae_rs_kwh": round(float(gdam_mae), 3) if gdam_mae is not None else None,
@@ -675,4 +730,6 @@ class IEXPriceForecaster:
             "p75_clearance_reliability_pct": round(float(p75_clearance), 2),
             "top_10_dam_feature_importances": importances,
         }
+        if tier3_metrics is not None:
+            metrics["tier3"] = tier3_metrics
         return test_df, metrics

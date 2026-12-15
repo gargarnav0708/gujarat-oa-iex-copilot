@@ -84,6 +84,11 @@ def parse_args() -> argparse.Namespace:
         help="Run the Tier 2 seasonal ablation gate across Winter, Summer, and Monsoon.",
     )
     parser.add_argument(
+        "--no-probabilistic",
+        action="store_true",
+        help="Disable Tier 3 OOF-stacked LightGBM + rolling CQR + spike hurdle (use XGBoost quantiles only).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=str,
         default="outputs",
@@ -192,6 +197,7 @@ def main() -> None:
         feature_override=curated_stage_a,
         tune=args.tune,
         n_trials=args.tune_trials,
+        probabilistic=not args.no_probabilistic,
     )
     print(
         f"      Backtest Window : {ml_metrics['test_start']} to {ml_metrics['test_end']} "
@@ -199,7 +205,7 @@ def main() -> None:
         f"Stage B: {ml_metrics['num_stage_b_rtm_features']} feats)"
     )
     print(
-        f"      DAM MAE         : ₹{ml_metrics['dam_mae_rs_kwh']:.3f}/kWh | "
+        f"      DAM MAE         : ₹{ml_metrics['dam_mae_rs_kwh']:.3f}/kWh (XGB: ₹{ml_metrics['xgb_dam_mae_rs_kwh']:.3f}) | "
         f"GDAM MAE: ₹{ml_metrics['gdam_mae_rs_kwh']:.3f}/kWh | "
         f"Pinball (P25/P50/P75): {ml_metrics['dam_pinball_p25']:.3f} / {ml_metrics['dam_pinball_p50']:.3f} / {ml_metrics['dam_pinball_p75']:.3f} | "
         f"P75 Clearance: {ml_metrics['p75_clearance_reliability_pct']:.1f}%"
@@ -208,6 +214,15 @@ def main() -> None:
         f"      RTM MAE         : Stage A (D-1 11AM) ₹{ml_metrics['stage_a_rtm_mae_rs_kwh']:.3f}/kWh | "
         f"Stage B (Intraday T-1.5h) ₹{ml_metrics['stage_b_rtm_mae_rs_kwh']:.3f}/kWh"
     )
+    if "tier3" in ml_metrics:
+        for t_name, t_m in ml_metrics["tier3"].items():
+            print(
+                f"      Tier 3 [{t_name:4s}]   : Cov50={t_m['coverage_50']*100:.1f}% (W=₹{t_m['width_50']:.2f}) | "
+                f"Cov80={t_m['coverage_80']*100:.1f}% (W=₹{t_m['width_80']:.2f}) | "
+                f"Crossings={t_m['crossings_after_sort']} | "
+                f"Spike Brier={t_m['brier']:.4f} (Clim={t_m['brier_climatology']:.4f}) | "
+                f"AUC={t_m['auc']} | Hurdle MAE=₹{t_m['hurdle_mae']:.3f}"
+            )
 
     print("\n[5/6] Simulating Gujarat (GERC) Open Access bidding & load shifting...")
     gerc = GERCConfig()
@@ -259,7 +274,15 @@ def main() -> None:
         )
         print(
             f"      Optimal Procurement Mix  : {summary['dam_energy_share_pct']}% {summary['day_ahead_market_used']} + "
-            f"{summary['rtm_energy_share_pct']}% RTM + {summary['discom_energy_share_pct']}% DISCOM"
+            f"{summary['rtm_energy_share_pct']}% RTM + {summary['discom_energy_share_pct']}% DISCOM | "
+            f"Avg Holdback: {summary['avg_holdback_frac']*100:.1f}%"
+        )
+        print(
+            f"      MILP & Demand Charges    : Solved {summary['milp_days_solved']}/{summary['milp_days_solved']+summary['milp_days_fallback']} days | "
+            f"Starts/day={summary['avg_starts_per_day']} | Peak {summary['peak_mw_flat']}->{summary['peak_mw_milp']} MW | "
+            f"Demand Rs.{summary['monthly_demand_charge_flat_lakhs']}->{summary['monthly_demand_charge_milp_lakhs']} L/mo | "
+            f"DSM Risk Rs.{summary['monthly_dsm_risk_lakhs']} L/mo | "
+            f"Total Bill (incl. Demand): Rs.{summary['monthly_total_cost_ai_lakhs']} -> Rs.{summary['monthly_total_cost_ai_shift_lakhs']} L/mo"
         )
 
         if mode == OAMode.EHV_66KV_STANDARD:
