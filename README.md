@@ -1,38 +1,87 @@
-#  Gujarat Open Access (GERC) + IEX AI Bidding Co-Pilot
+# ⚡ Gujarat Open Access (GERC) + IEX AI Bidding Co-Pilot
 
-An AI-powered electricity market intelligence, price forecasting, and Open Access (OA) bidding & load-shifting simulator tailored for Commercial & Industrial (C&I) consumers in **Gujarat** (`DGVCL`, `PGVCL`, `UGVCL`, `MGVCL`, and `GETCO` EHV).
+An industry-grade electricity market intelligence, causal multi-quantile price forecasting, and Open Access (OA) procurement & load-shifting simulator tailored for Commercial & Industrial (C&I) consumers in **Gujarat** (`DGVCL`, `PGVCL`, `UGVCL`, `MGVCL`, and `GETCO` 66 kV EHV / 11–33 kV HT).
 
-Built on top of the **[IEXInsiderMCP](https://github.com/divyeshBhartiya/IEXInsiderMCP)** dataset (**289,214 15-minute blocks** across **DAM**, **RTM**, and **GDAM** from January 2023 to September 2025) and live/historical **Open-Meteo Weather API** telemetry for Gujarat's **Khavda / Kutch Ultra-Mega Renewable Energy Park (`23.83°N, 69.73°E`)**, this repository implements:
-
-1. **Live & Historical Weather API Integration (`GujaratWeatherClient`):**
-   - Queries the **Open-Meteo Historical Archive API** and **7-Day Forecast API** for Gujarat (`23.83°N, 69.73°E` Kutch RE Hub & `23.02°N, 72.57°E` Ahmedabad GIDC Industrial Hub) with automatic CSV caching (`data/gujarat_weather_cache.csv`) and an offline climatological physics fallback.
-   - Extracts **Solar Irradiance (`W/m²`)**, **100m Wind Turbine Hub-Height Speed (`km/h`)**, **Cloud Cover (`%`)**, **Ambient Temperature (`°C`)**, **Relative Humidity (`%`)**, **Cooling Degree Load Index**, and normalized **Gujarat Solar & Wind Generation Indices**.
-2. **Weather-Aware Multi-Quantile XGBoost Price Forecasting (`IEXPriceForecaster`):**
-   - Predicts Day-Ahead Market (`DAM P25`, `P50`, `P75`) and intraday Real-Time Market (`RTM P50`) clearing prices across 27+ market and meteorological features with zero lookahead leakage.
-3. **Hybrid Prophet + PyTorch Sequence LSTM + XGBoost Quantile Research Lab (`notebooks/01_Prophet_LSTM_XGBoost_Weather_Experiments.ipynb`):**
-   - Full experimental Jupyter Notebook benchmarking **Prophet additive Fourier/Changepoint decomposition**, a **2-layer PyTorch LSTM (`IEXSequenceLSTM`)** for long-term sequential dependencies, and a **Hybrid Stacked Meta-Ensemble (Prophet + PyTorch LSTM + Weather-Aware Multi-Quantile XGBoost)**.
-4. **Official Gujarat (GERC) Open Access Cost Stack Engine (`GERCConfig`):**
-   - Accounts for HTP-I DISCOM Base Energy Charges, FPPPA, Time-of-Use (ToU) Peak surcharges (`+₹0.85/kWh`) & Solar concessions (`-₹0.45/kWh`), Cross-Subsidy Surcharge (`CSS ₹1.79/kWh`), Additional Surcharge (`AS ₹1.36/kWh`), GETCO STU transmission charges (`₹0.39/kWh`), DISCOM wheeling (`₹0.60/kWh`), and cumulative technical losses (`ISTS 3.20%`, `STU 3.35%`, `Wheeling 7.50%`).
-5. **Dynamic 15-Minute Breakeven Bid Laddering, DAM/RTM Arbitrage & Automated 1 MW Load Shifting (`GujaratOABiddingSimulator`):**
-   - Guarantees zero overpayment traps relative to the consumer's ToU DISCOM tariff and shifts flexible industrial load out of Evening Peak hours (`18:00–22:00`) into the lowest-landed-cost midday Solar/IEX dip blocks (`10:00–16:00`).
-6. **Interactive Self-Contained HTML Dashboard:**
-   - Exports an interactive Chart.js dashboard (`outputs/gujarat_oa_dashboard.html`) and structured JSON results (`outputs/gujarat_simulation_results.json`).
+Built on **289,214 15-minute IEX records** (`DAM`, `GDAM`, and `RTM` from January 2023 to September 2025, reindexed onto a gap-free **96,480-block** 15-minute calendar grid), the system enforces strict **D-1 vs. Intraday causal timing**, validates external market/grid scrapers with explicit **schema & freshness contracts**, and optimizes procurement across **GERC HTP-I Time-of-Use (ToU)** cost stacks.
 
 ---
 
-## Headline Backtest Results (June–September 2025, 11,616 15-Min Blocks)
+## Core Architecture & Causal Market Clock
 
-For a **5 MW Industrial Plant in Gujarat** (`4 MW` fixed base load + `1 MW` flexible shiftable load, consuming `3.60 MU/month`) using the **Weather-Aware Multi-Quantile XGBoost Co-Pilot**:
+Real IEX electricity trading runs on two distinct causal decision horizons. Mixing them causes lookahead leakage. This codebase enforces strict separation:
 
-| Procurement Strategy | 66 kV EHV Standard OA<br/>*(Pays Full CSS + AS)* | 11/33 kV HT Standard OA<br/>*(Pays CSS + AS + Wheeling)* | 11/33 kV Green / Captive OA<br/>*(CSS & AS Waived)* |
+```text
+  [1] Continuous 15-Min Calendar Grid (data_loader.py)
+      └─ 96,480 blocks (2023-01-01 to 2025-10-01) — zero row-shift across gaps
+            │
+            ▼
+  [2] Exogenous Enrichment & Schema Contract Gate
+      ├─ GujaratWeatherClient   (weather.py):   5 Indian nodes + D-1 Previous Runs NWP + Solar Zenith + 24h/72h Temp EWMAs + Wind U/V
+      ├─ GridIndiaScraper       (scrapers.py):  NLDC/WRLDC peak demand, thermal outages, hydro %, coal days + schema/freshness validation
+      ├─ IEXMarketSnapshotScraper (scrapers.py): W2 (Gujarat) ACP congestion spread + real DAM Demand/Supply/MCV bid-curve curvature
+      ├─ IndianHolidayCalendar  (calendar_features.py): National + Gujarat GIDC holidays, bridge days, Diwali shutdown window
+      └─ FuelMarginalCostProxy  (fuel_proxy.py): Quarterly GERC FPPPA + imported coal & RLNG peaker marginal cost proxy
+            │
+            ├──────────────────────────────────────────────────────────────┐
+            ▼                                                              ▼
+  [3A] Stage A: Pre-DAM Gate Closure (D-1 11:00 AM IST)          [3B] Stage B: Intraday RTM (T-1.5h)
+      • Predicts DAM (P25/P50/P75), GDAM (P25/P50/P75),              • Runs across IEX's 48 two-block sessions
+        and Expected RTM (P50)                                       • Sees cleared DAM/GDAM + session-aligned
+      • FORBIDS today's DAM_MCP, GDAM_MCP, current-day                 realized RTM lags (t-6/7, t-8/9, t-12/13)
+        demand/supply & intraday lags                                • Drives live RTM top-up / arbitrage bids
+            │                                                              │
+            └──────────────────────────────┬───────────────────────────────┘
+                                           ▼
+  [4] GERC Cost-Stack & Bidding Simulator (config.py + optimizer.py)
+      • Standard OA (66 kV EHV & 11/33 kV HT) settles against DAM_MCP; Green/Captive OA settles against GDAM_MCP
+      • Guarantees Rate_AI <= DISCOM_ToU_Rate via exact breakeven MCP inversion + shifts 1 MW flexible load to midday solar dip
+```
+
+---
+
+## Key Engineering Modules
+
+| Module | Purpose & Production Guarantees |
+| :--- | :--- |
+| [`src/gujarat_oa_copilot/data_loader.py`](src/gujarat_oa_copilot/data_loader.py) | Pivots `DAM`, `GDAM`, and `RTM` blocks onto `Timestamp` and reindexes onto a continuous `15min` calendar grid so `.shift(192)` is always exactly 48 hours. |
+| [`src/gujarat_oa_copilot/weather.py`](src/gujarat_oa_copilot/weather.py) | Multi-node weather client across **Kutch RE Hub** (`23.83°N, 69.73°E`), **Ahmedabad GIDC** (`23.02°N, 72.57°E`, weight `0.15`), **Delhi** (`0.35`), **Mumbai** (`0.30`), and **Chennai** (`0.20`). Supports Open-Meteo's **Previous Runs API (`*_previous_day1`)** for historical D-1 NWP forecasts, plus **Solar Zenith Angle**, **24h/72h backward-only Thermal Inertia EWMAs**, and **Wind U/V vectors**. |
+| [`src/gujarat_oa_copilot/scrapers.py`](src/gujarat_oa_copilot/scrapers.py) | `GridIndiaScraper` & `IEXMarketSnapshotScraper` with strict schema/unit/bounds/freshness validation (`validate_grid_india_schema`, `validate_iex_snapshot_schema`) returning structured `FeedContractReport` audits and triggering safe fallbacks if an upstream portal changes HTML or times out. |
+| [`src/gujarat_oa_copilot/calendar_features.py`](src/gujarat_oa_copilot/calendar_features.py) | Uses `holidays` (`IN` / `GJ`) + Gujarat industrial rules (Uttarayan, Gujarat Day, Diwali 5-day GIDC shutdown, pre/post-holiday ramps, and bridge days). |
+| [`src/gujarat_oa_copilot/fuel_proxy.py`](src/gujarat_oa_copilot/fuel_proxy.py) | Quarterly GERC FPPPA trajectory (`₹2.55–₹2.95/kWh`) + imported coal & RLNG peaker marginal cost proxy with schema validation (`validate_fuel_schema`). |
+| [`src/gujarat_oa_copilot/forecaster.py`](src/gujarat_oa_copilot/forecaster.py) | Enforces `FORBIDDEN_STAGE_A_FEATURES`, non-crossing quantile rearrangement (`P25 <= P50 <= P75`), walk-forward `TimeSeriesSplit` (`gap=192` / 48h embargo) hyperparameter tuning, and session-aligned Stage B intraday RTM forecasting. |
+| [`src/gujarat_oa_copilot/config.py`](src/gujarat_oa_copilot/config.py) | Official GERC HTP-I tariff (`₹4.45 + ₹2.85 FPPPA`, ToU peak `+₹0.85`, solar `-₹0.45`), compounding losses (`ISTS 3.20%`, `STU 3.35%`, `Wheeling 7.50%`), CSS (`₹1.79`), AS (`₹1.36`), and exact breakeven MCP solver. |
+| [`src/gujarat_oa_copilot/optimizer.py`](src/gujarat_oa_copilot/optimizer.py) | Compares 4 procurement strategies (`100% DISCOM`, `Naive Fixed Cap`, `Causal AI Co-Pilot`, `Causal AI + 1 MW Load Shift`) activating `GDAM_MCP` for Green/Captive OA. |
+| [`src/gujarat_oa_copilot/ablation.py`](src/gujarat_oa_copilot/ablation.py) | 3-season CI ablation benchmark (**Winter**, **Summer**, **Monsoon**) gating feature tiers by out-of-sample Pinball Loss and MAE. |
+| [`src/gujarat_oa_copilot/dashboard.py`](src/gujarat_oa_copilot/dashboard.py) | Exports an interactive self-contained Chart.js dashboard (`outputs/gujarat_oa_dashboard.html`) and JSON telemetry (`outputs/gujarat_simulation_results.json`). |
+
+---
+
+## Verified Backtest & Seasonal Ablation Results
+
+### 1. Out-of-Sample Backtest (`2025-06-01` to `2025-09-29` • `11,612` 15-Min Blocks)
+
+* **Stage A Day-Ahead MAE:** `DAM = ₹0.670/kWh` | `GDAM = ₹0.659/kWh` | **Pinball (`P25/P50/P75`):** `0.281 / 0.335 / 0.263` | **P75 Clearance Reliability:** `83.5%`
+* **Stage B Intraday RTM MAE (T-1.5h):** **`₹0.662/kWh`** *(vs. `₹1.041/kWh` for Stage A pre-DAM D-1 RTM)*
+
+For a **5 MW C&I Plant in Gujarat** (`4 MW` base + `1 MW` flexible shiftable load):
+
+| Procurement Strategy | 66 kV EHV Standard OA (`DAM`) | 11/33 kV HT Standard OA (`DAM`) | 11/33 kV Green / Captive OA (`GDAM`) |
 | :--- | :---: | :---: | :---: |
-| **0. 100% DISCOM Baseline (HTP-I)** | `₹7.47 / kWh`<br/>*(₹268.95 Lakhs / mo)* | `₹7.47 / kWh`<br/>*(₹268.95 Lakhs / mo)* | `₹7.47 / kWh`<br/>*(₹268.95 Lakhs / mo)* |
-| **1. Naive Fixed OA Bidding**<br/>*(Static ₹3.60 cap, 09:00–17:00)* | `₹6.93 / kWh`<br/>*(₹249.63 Lakhs / mo — 7.18% saved)* | `₹7.19 / kWh`<br/>*(₹258.71 Lakhs / mo — 3.81% saved)* | `₹6.04 / kWh`<br/>*(₹217.31 Lakhs / mo — 19.20% saved)* |
-| **2. AI Co-Pilot (DAM + RTM Arbitrage)**<br/>*(Dynamic ToU breakeven + Weather RTM split)* | `₹6.60 / kWh`<br/>*(₹237.67 Lakhs / mo — **11.63% saved**)* | `₹6.98 / kWh`<br/>*(₹251.44 Lakhs / mo — **6.51% saved**)* | `₹4.50 / kWh`<br/>*(₹161.90 Lakhs / mo — **39.80% saved**)* |
-| **3. AI Co-Pilot + 1 MW Load Shift**<br/>*(Shifts 1 MW out of Evening Peak)* | **`₹6.52 / kWh`**<br/>*(₹234.68 Lakhs / mo — **12.74% saved**)* | **`₹6.92 / kWh`**<br/>*(₹249.03 Lakhs / mo — **7.41% saved**)* | **`₹4.36 / kWh`**<br/>*(₹157.13 Lakhs / mo — **41.58% saved**)* |
-| **Net Monthly Savings (vs. DISCOM)** | **`₹34.27 Lakhs / month`** | **`₹19.92 Lakhs / month`** | **`₹111.82 Lakhs / month`** |
-| **Net Annual Savings (vs. DISCOM)** | **`₹4.17 Crores / year`** | **`₹2.42 Crores / year`** | **`₹13.60 Crores / year`** |
-| **Optimal Energy Mix (DAM / RTM / DISCOM)** | `52.5% DAM` • `17.9% RTM`<br/>`29.6% DISCOM` | `33.4% DAM` • `11.6% RTM`<br/>`55.0% DISCOM` | `72.9% DAM` • `17.4% RTM`<br/>`9.7% DISCOM` |
+| **0. 100% DISCOM Baseline (HTP-I)** | `₹7.47 / kWh` (`₹268.85 L/mo`) | `₹7.47 / kWh` (`₹268.85 L/mo`) | `₹7.47 / kWh` (`₹268.85 L/mo`) |
+| **1. Naive Fixed OA Bidding** | `₹6.94 / kWh` (`7.17%` saved) | `₹7.19 / kWh` (`3.79%` saved) | `₹6.13 / kWh` (`17.89%` saved) |
+| **2. Causal AI Co-Pilot (No Shift)** | `₹6.60 / kWh` (`11.59%` saved) | `₹6.99 / kWh` (`6.46%` saved) | `₹4.73 / kWh` (`36.68%` saved) |
+| **3. Causal AI + 1 MW Load Shift** | **`₹6.52 / kWh` (`12.71%` saved)** | **`₹6.92 / kWh` (`7.36%` saved)** | **`₹4.61 / kWh` (`38.36%` saved)** |
+| **Annualized Savings vs. DISCOM** | **`₹4.16 Crores / year`** | **`₹2.41 Crores / year`** | **`₹12.55 Crores / year`** |
+
+### 2. Three-Season CI Ablation Gate (`--ablate`)
+
+| Feature Tier | Winter (`Nov 24–Feb 25`) MAE / Pinball | Summer (`Mar 25–Jun 25`) MAE / Pinball | Monsoon (`Jul 25–Sep 25`) MAE / Pinball |
+| :--- | :---: | :---: | :---: |
+| `0_Base_Market_Lags` | `₹0.430` / `0.1895` | `₹0.749` / `0.3364` | `₹0.641` / `0.2779` |
+| `1_Plus_MultiNode_Weather_Physics` | `₹0.418` / `0.1873` | **`₹0.744`** / **`0.3355`** | **`₹0.636`** / `0.2796` |
+| `2_Plus_Holiday_Calendar` | **`₹0.414`** / **`0.1851`** | `₹0.748` / `0.3358` | `₹0.638` / `0.2794` |
+
+> **Engineering Takeaway:** The ablation gate caught that synthetic fallback curves (when historical Grid-India daily PSP CSVs aren't cached) dilute Summer/Monsoon tree splits (`-1.13%` / `-2.30%` Pinball Loss). Accordingly, `cli.py` checks `FeedContractReport.fallback_triggered` and automatically gates unverified fallback proxies out of Stage A training until real Grid-India / W2 ACP archives are provided, while retaining **real** weather physics, **real** `IndianHolidayCalendar` flags, and **real** IEX order-book curvature (`Bid_*_Lag2d`).
 
 ---
 
@@ -40,71 +89,67 @@ For a **5 MW Industrial Plant in Gujarat** (`4 MW` fixed base load + `1 MW` flex
 
 ```text
 gujarat-oa-iex-copilot/
-├── README.md                              # Project documentation, math, and CLI usage
-├── requirements.txt                       # Python dependencies (XGBoost, PyTorch, Requests, Jupyter)
-├── pyproject.toml                         # Standard PEP 621 package configuration
-├── run_demo.py                            # Quick-start CLI runner script
-├── notebooks/
-│   └── 01_Prophet_LSTM_XGBoost_Weather_Experiments.ipynb  # Executed Prophet + PyTorch LSTM + Weather XGBoost Lab
-├── src/
-│   └── gujarat_oa_copilot/
-│       ├── __init__.py                    # Package exports
-│       ├── config.py                      # GERC HTP-I Tariff, ToU, CSS, AS, Losses & Breakeven engine
-│       ├── data_loader.py                 # Synchronizes 289K 15-min DAM, RTM & GDAM records
-│       ├── weather.py                     # Open-Meteo Archive & 7-Day Forecast API client for Gujarat RE Hub
-│       ├── forecaster.py                  # Weather-aware multi-quantile XGBoost forecaster (P25/P50/P75)
-│       ├── optimizer.py                   # 4-strategy Gujarat OA bidding & load-shift simulator
-│       ├── dashboard.py                   # Interactive Chart.js HTML report generator
-│       └── cli.py                         # Command-line interface implementation
-├── tests/
-│   └── test_copilot.py                    # Unit tests for GERC math, Weather API client & optimizer
+├── README.md
+├── pyproject.toml
+├── requirements.txt
+├── run_demo.py
 ├── data/
-│   └── gujarat_weather_cache.csv          # Cached Open-Meteo hourly weather for Kutch RE Hub (2023-2025)
+│   ├── IEX_Market_Data.csv                  # 289,214 15-min IEX DAM/GDAM/RTM blocks (2023-2025)
+│   └── gujarat_weather_cache.csv            # Cached Open-Meteo hourly telemetry for Kutch RE Hub
+├── notebooks/
+│   └── 01_Prophet_LSTM_XGBoost_Weather_Experiments.ipynb
 ├── outputs/
-│   ├── gujarat_oa_dashboard.html          # Generated interactive Chart.js dashboard
-│   └── gujarat_simulation_results.json    # Complete backtest metrics & 24-hour trace JSON
-└── IEXInsiderMCP/                         # Upstream IEXInsiderMCP repo containing IEX_Market_Data.csv
+│   ├── gujarat_oa_dashboard.html            # Interactive Chart.js dashboard
+│   ├── gujarat_simulation_results.json      # Structured ML metrics, contracts & scenario KPIs
+│   └── seasonal_ablation_results.csv        # Generated when running with --ablate
+├── src/gujarat_oa_copilot/
+│   ├── __init__.py
+│   ├── ablation.py                          # 3-season Pinball Loss & MAE CI ablation gate
+│   ├── calendar_features.py                 # Indian national & Gujarat GIDC holiday calendar
+│   ├── cli.py                               # End-to-end CLI orchestrator
+│   ├── config.py                            # GERC HTP-I tariff, losses, CSS/AS & breakeven solver
+│   ├── dashboard.py                         # Self-contained HTML/Chart.js report builder
+│   ├── data_loader.py                       # Continuous 15-minute calendar grid loader
+│   ├── forecaster.py                        # Stage A/B causal multi-quantile XGBoost forecaster
+│   ├── fuel_proxy.py                        # FPPPA, coal & RLNG peaker marginal cost proxy
+│   ├── optimizer.py                         # 4-strategy OA bidding & load-shifting simulator
+│   ├── scrapers.py                          # Grid-India & IEX W2 ACP scrapers + schema contracts
+│   └── weather.py                           # Multi-node NWP (Previous Runs API) & physics features
+└── tests/
+    └── test_copilot.py                      # 15 unit, zero-lookahead, contract & ablation tests
 ```
 
 ---
 
-## Quick Start
+## Quick Start & Testing
 
 ### 1. Install Dependencies
 
 ```bash
 pip install -r requirements.txt
-# Or install as an editable Python package:
+# Or install as an editable package:
 pip install -e .
 ```
 
-### 2. Run the Full Backtest (with Live Open-Meteo Weather API) & Generate Dashboard
+### 2. Run the End-to-End Pipeline
 
 ```bash
-python3 run_demo.py
+# Offline/cached fast run (uses cached weather + deterministic fallbacks)
+python3 run_demo.py --no-live-weather
+
+# Full run with live Open-Meteo NWP / portal probes + 3-season ablation gate + hyperparameter tuning
+python3 run_demo.py --ablate --tune --tune-trials 10 --output-dir outputs
 ```
 
-Or run with **Walk-Forward `TimeSeriesSplit` (`gap=192` blocks / 48-hour embargo) + Early Stopping Hyperparameter Optimization (`--tune`)**:
-
-```bash
-python3 run_demo.py \
-  --tune \
-  --tune-trials 10 \
-  --base-load-mw 4.0 \
-  --flex-load-mw 1.0 \
-  --split-date 2025-06-01 \
-  --demo-date 2025-07-20 \
-  --output-dir outputs
-```
-
-### 3. Explore the Prophet + PyTorch LSTM + Weather-XGBoost Notebook
-
-```bash
-jupyter notebook notebooks/01_Prophet_LSTM_XGBoost_Weather_Experiments.ipynb
-```
-
-### 4. Run Unit Tests
+### 3. Run the Verification & Causal Contract Test Suite
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+The test suite verifies:
+* **Zero-Lookahead Guarantee:** Shuffling and poisoning future rows (`t+1 ... t+96`) across the full Tier 1 + Tier 2 pipeline leaves Stage A & Stage B predictions at `t` bit-for-bit identical.
+* **Time-Grid Continuity:** Confirms `load_iex_dataset()` produces a strictly continuous 15-minute `Timestamp` grid and raises `ValueError` on gapped DataFrames.
+* **Stage A / Stage B Contracts:** Enforces that `DAM_MCP`, `GDAM_MCP`, `W2_ACP`, and intraday lags are excluded from Stage A, while Stage B aligns intraday lags to IEX's 48 two-block RTM sessions.
+* **Scraper Schema & Freshness Contracts:** Tests `MW → GW` and `₹/MWh → ₹/kWh` auto-normalization, physical bounds rejection, staleness rejection, and safe fallback triggers.
+* **GERC Regulatory & Green OA Identities:** Verifies exact breakeven parity, `Rate_AI <= DISCOM_Rate`, `GDAM_MCP` routing for Green OA, and non-crossing quantiles (`P25 <= P50 <= P75`).

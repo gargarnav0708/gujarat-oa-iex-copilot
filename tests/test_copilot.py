@@ -1,6 +1,6 @@
 """
-Unit & Causal-Contract Tests for Gujarat Open Access (GERC), Multi-Node Weather,
-Two-Stage Causal Forecaster (Stage A/B), and GDAM/DAM/RTM Optimizer.
+Comprehensive Unit, Causal-Contract, Scraper-Schema & Ablation Tests
+for the Gujarat Open Access (GERC) + IEX AI Bidding Co-Pilot (Tier 1 & Tier 2).
 """
 
 import os
@@ -11,14 +11,19 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
+from gujarat_oa_copilot.ablation import run_seasonal_ablation_gate
+from gujarat_oa_copilot.calendar_features import IndianHolidayCalendar
 from gujarat_oa_copilot.config import ConsumerProfile, GERCConfig, OAMode
 from gujarat_oa_copilot.data_loader import load_iex_dataset
 from gujarat_oa_copilot.forecaster import IEXPriceForecaster
+from gujarat_oa_copilot.fuel_proxy import FuelMarginalCostProxy
 from gujarat_oa_copilot.optimizer import GujaratOABiddingSimulator
+from gujarat_oa_copilot.scrapers import GridIndiaScraper, IEXMarketSnapshotScraper, ScraperValidationError
 from gujarat_oa_copilot.weather import GujaratWeatherClient
 
 
 def _build_synthetic_continuous_iex(start: str = "2025-05-01", num_days: int = 16) -> pd.DataFrame:
+    """Generates a continuous 15-minute synthetic IEX DAM/GDAM/RTM dataset."""
     rng = np.random.default_rng(123)
     ts = pd.date_range(start=start, periods=num_days * 96, freq="15min")
     hr = ts.hour + ts.minute / 60.0
@@ -27,6 +32,9 @@ def _build_synthetic_continuous_iex(start: str = "2025-05-01", num_days: int = 1
     dam = np.clip(diurnal + rng.normal(0, 0.25, len(ts)), 1.5, 9.5)
     gdam = np.clip(dam - 0.35 + rng.normal(0, 0.15, len(ts)), 1.0, 9.5)
     rtm = np.clip(dam + rng.normal(0, 0.35, len(ts)), 1.2, 10.0)
+    demand = 8.0 + 2.0 * np.sin(2 * np.pi * hr / 24.0)
+    supply = 10.0 + 1.5 * np.cos(2 * np.pi * hr / 24.0)
+    mcv = np.minimum(demand, supply) * 0.72
     return pd.DataFrame(
         {
             "Timestamp": ts,
@@ -36,13 +44,16 @@ def _build_synthetic_continuous_iex(start: str = "2025-05-01", num_days: int = 1
             "DAM_MCP": dam,
             "GDAM_MCP": gdam,
             "RTM_MCP": rtm,
-            "DAM_IEX_Demand": 8.0 + 2.0 * np.sin(2 * np.pi * hr / 24.0),
-            "DAM_IEX_Supply": 10.0 + 1.5 * np.cos(2 * np.pi * hr / 24.0),
+            "DAM_IEX_Demand": demand,
+            "DAM_IEX_Supply": supply,
+            "DAM_MCV": mcv,
         }
     )
 
 
 class TestGERCConfigAndOptimizer(unittest.TestCase):
+    """Validates GERC tariff math, breakeven identities, and GDAM/DAM/RTM simulation."""
+
     def setUp(self) -> None:
         self.gerc = GERCConfig()
 
@@ -65,7 +76,7 @@ class TestGERCConfigAndOptimizer(unittest.TestCase):
         landed = self.gerc.get_oa_landed_cost(be_mcp, mode=OAMode.HT_11_33KV_STANDARD)
         self.assertAlmostEqual(landed, discom_rate, places=5)
 
-    def test_weather_client_enrichment_multi_node(self) -> None:
+    def test_weather_client_enrichment_multi_node_and_physics(self) -> None:
         dates = pd.date_range("2025-07-01", periods=1, freq="D")
         rows = [
             {
@@ -87,10 +98,19 @@ class TestGERCConfigAndOptimizer(unittest.TestCase):
         for col in client.WEATHER_FEATURES:
             self.assertIn(col, enriched.columns)
             self.assertFalse(enriched[col].isna().any())
-        midday_solar = enriched.loc[enriched["Hour_Float"] == 12.5, "Solar_Radiation_Wm2"].iloc[0]
-        midnight_solar = enriched.loc[enriched["Hour_Float"] == 1.0, "Solar_Radiation_Wm2"].iloc[0]
-        self.assertGreater(midday_solar, midnight_solar)
-        # Verify pan-India weighted temp and node diversity
+
+        # Solar physics check: midday zenith < 45°, midnight cos(zenith) == 0
+        midday = enriched.loc[enriched["Hour_Float"] == 12.5].iloc[0]
+        midnight = enriched.loc[enriched["Hour_Float"] == 1.0].iloc[0]
+        self.assertGreater(midday["Solar_Radiation_Wm2"], midnight["Solar_Radiation_Wm2"])
+        self.assertLess(midday["Solar_Zenith_Deg"], 45.0)
+        self.assertAlmostEqual(midnight["Cos_Solar_Zenith"], 0.0)
+
+        # Wind U/V vector magnitude identity
+        mag = np.sqrt(enriched["Wind_U_100m_kmh"] ** 2 + enriched["Wind_V_100m_kmh"] ** 2)
+        self.assertTrue(np.allclose(mag, enriched["Wind_Speed_100m_kmh"], atol=0.05))
+
+        # Pan-India weighted temp & multi-node diversity
         self.assertTrue(np.allclose(enriched["Temp_C"], enriched["LoadHub_Temp_C"]))
         self.assertFalse(np.allclose(enriched["Delhi_Temp_C"], enriched["Chennai_Temp_C"]))
         self.assertEqual(set(meta["pan_india_nodes"]), {"ahmedabad_load", "delhi_load", "mumbai_load", "chennai_load"})
@@ -103,13 +123,14 @@ class TestGERCConfigAndOptimizer(unittest.TestCase):
                 "relative_humidity_2m_previous_day1": [75, 77],
                 "shortwave_radiation_previous_day1": [0.0, 0.0],
                 "wind_speed_100m_previous_day1": [21.5, 22.0],
+                "wind_direction_100m_previous_day1": [230.0, 235.0],
                 "cloud_cover_previous_day1": [40, 45],
             }
         }
         parsed = GujaratWeatherClient._parse_hourly_payload(payload, suffix="_previous_day1")
         self.assertEqual(len(parsed), 2)
         self.assertAlmostEqual(parsed["Temp_C"].iloc[0], 28.1)
-        self.assertAlmostEqual(parsed["Wind_Speed_100m_kmh"].iloc[1], 22.0)
+        self.assertAlmostEqual(parsed["Wind_Direction_100m_Deg"].iloc[1], 235.0)
 
     def test_ai_strategy_never_exceeds_discom_cost(self) -> None:
         dates = pd.date_range("2025-07-01", periods=2, freq="D")
@@ -199,25 +220,23 @@ class TestGERCConfigAndOptimizer(unittest.TestCase):
 
 
 class TestTier1CausalIntegrity(unittest.TestCase):
+    """Validates time-grid continuity, Stage A/B feature contracts, and zero lookahead."""
+
     def test_time_grid_continuity_and_calendar_lag(self) -> None:
-        # 1. Real IEX CSV reindexing produces exact 15-minute calendar grid
         real_df = load_iex_dataset()
         diffs = real_df["Timestamp"].diff().dropna()
         self.assertTrue(diffs.eq(pd.Timedelta("15min")).all())
 
-        # 2. Gapped input raises ValueError in engineer_features
         gapped = _build_synthetic_continuous_iex(num_days=4).drop(index=150).reset_index(drop=True)
         with self.assertRaises(ValueError):
             IEXPriceForecaster.engineer_features(gapped)
 
-        # 3. With a calendar-reindexed missing day (NaNs), shift(2*96) still equals exact 48h
         syn = _build_synthetic_continuous_iex(num_days=5)
         syn.loc[syn["Date"] == pd.Timestamp("2025-05-03"), "DAM_MCP"] = np.nan
         feats = IEXPriceForecaster.engineer_features(syn)
         day5_row = feats.loc[feats["Date"] == pd.Timestamp("2025-05-05")].iloc[0]
         day3_row = feats.loc[feats["Date"] == pd.Timestamp("2025-05-03")].iloc[0]
         day2_row = feats.loc[feats["Date"] == pd.Timestamp("2025-05-02")].iloc[0]
-        # 48h prior to May 5 is May 3 (NaN), NOT May 2!
         self.assertTrue(np.isnan(day5_row["DAM_MCP_Lag2d"]))
         self.assertAlmostEqual(day5_row["DAM_MCP_Lag3d"], day2_row["DAM_MCP"])
         self.assertTrue(np.isnan(day3_row["DAM_MCP"]))
@@ -229,27 +248,29 @@ class TestTier1CausalIntegrity(unittest.TestCase):
             multi_node_cache_path="/tmp/nonexistent_multi_cache.csv",
         )
         df, _ = client.enrich_iex_dataframe(df, use_live_api=False)
+        df, _ = GridIndiaScraper(cache_path="/tmp/no_gi.csv").enrich_iex_dataframe(df, use_live=False)
+        df, _ = IEXMarketSnapshotScraper(cache_path="/tmp/no_w2.csv").enrich_iex_dataframe(df, use_live=False)
+        df = IndianHolidayCalendar().enrich_iex_dataframe(df)
+        df, _ = FuelMarginalCostProxy(cache_path="/tmp/no_fuel.csv").enrich_iex_dataframe(df)
+
         forecaster = IEXPriceForecaster({"n_estimators": 20})
         forecaster.fit(df, split_date="2025-05-12")
 
-        # Forbidden current-day / Stage B columns must NEVER appear in Stage A
         forbidden = IEXPriceForecaster.FORBIDDEN_STAGE_A_FEATURES
         self.assertEqual(set(forecaster.active_stage_a_features).intersection(forbidden), set())
         self.assertEqual(set(forecaster.active_stage_a_rtm_features).intersection(forbidden), set())
         self.assertNotIn("DAM_MCP", forecaster.active_stage_a_rtm_features)
+        self.assertNotIn("W2_ACP", forecaster.active_stage_a_features)
 
-        # Stage B MUST contain cleared DAM and session-aligned intraday RTM lags
         for col in ["DAM_MCP", "RTM_MCP_Intraday_Lag6", "RTM_MCP_Intraday_Lag8", "RTM_MCP_Intraday_Lag12"]:
             self.assertIn(col, forecaster.active_stage_b_rtm_features)
 
-        # Stage A Lag1d settled RTM is NaN for Hour_Float >= 10.0, and populated for < 10.0
         feats = IEXPriceForecaster.engineer_features(df)
         late = feats.loc[(feats["Date"] >= "2025-05-03") & (feats["Hour_Float"] >= 10.0), "RTM_MCP_Lag1d_Settled"]
         early = feats.loc[(feats["Date"] >= "2025-05-03") & (feats["Hour_Float"] < 10.0), "RTM_MCP_Lag1d_Settled"]
         self.assertTrue(late.isna().all())
         self.assertFalse(early.isna().any())
 
-        # Session-aligned cutoff: even Block_Index (2nd block of 2-block session) must match odd partner cutoff
         b1_lag6 = feats.loc[feats["Block_Index"] == 11, "RTM_MCP_Intraday_Lag6"].iloc[10]
         b2_lag6 = feats.loc[feats["Block_Index"] == 12, "RTM_MCP_Intraday_Lag6"].iloc[10]
         self.assertAlmostEqual(b1_lag6, b2_lag6)
@@ -260,33 +281,43 @@ class TestTier1CausalIntegrity(unittest.TestCase):
             cache_path="/tmp/nonexistent_kutch_cache.csv",
             multi_node_cache_path="/tmp/nonexistent_multi_cache.csv",
         )
+        grid = GridIndiaScraper(cache_path="/tmp/no_gi.csv")
+        iex_snap = IEXMarketSnapshotScraper(cache_path="/tmp/no_w2.csv")
+        cal = IndianHolidayCalendar()
+        fuel = FuelMarginalCostProxy(cache_path="/tmp/no_fuel.csv")
+
+        def _enrich_full(raw: pd.DataFrame) -> pd.DataFrame:
+            out, _ = client.enrich_iex_dataframe(raw, use_live_api=False)
+            out, _ = grid.enrich_iex_dataframe(out, use_live=False)
+            out, _ = iex_snap.enrich_iex_dataframe(out, use_live=False)
+            out = cal.enrich_iex_dataframe(out)
+            out, _ = fuel.enrich_iex_dataframe(out)
+            return out
+
         forecaster = IEXPriceForecaster({"n_estimators": 25})
-        enriched_clean, _ = client.enrich_iex_dataframe(df, use_live_api=False)
+        enriched_clean = _enrich_full(df)
         forecaster.fit(enriched_clean, split_date="2025-05-11")
 
-        # Evaluate target timestamp `t` (Day 13, 12:00 PM)
         target_ts = pd.Timestamp("2025-05-13 12:00:00")
         feats_clean = IEXPriceForecaster.engineer_features(enriched_clean)
         pred_clean = forecaster.predict_stage_b(forecaster.predict_stage_a(feats_clean))
         row_clean = pred_clean.loc[pred_clean["Timestamp"] == target_ts].iloc[0]
 
-        # Non-crossing quantile check on all predictions
         self.assertTrue(np.all(pred_clean["Pred_DAM_P25"] <= pred_clean["Pred_DAM_P50"]))
         self.assertTrue(np.all(pred_clean["Pred_DAM_P50"] <= pred_clean["Pred_DAM_P75"]))
         self.assertTrue(np.all(pred_clean["Pred_GDAM_P25"] <= pred_clean["Pred_GDAM_P50"]))
         self.assertTrue(np.all(pred_clean["Pred_GDAM_P50"] <= pred_clean["Pred_GDAM_P75"]))
 
-        # Poison & shuffle future rows (t+1 ... t+96) on raw market dataframe
         poisoned = df.copy()
         t_idx = poisoned.index[poisoned["Timestamp"] == target_ts][0]
         future_slice = slice(t_idx + 1, t_idx + 97)
         rng = np.random.default_rng(99)
-        for col in ["DAM_MCP", "GDAM_MCP", "RTM_MCP", "DAM_IEX_Demand", "DAM_IEX_Supply"]:
+        for col in ["DAM_MCP", "GDAM_MCP", "RTM_MCP", "DAM_IEX_Demand", "DAM_IEX_Supply", "DAM_MCV"]:
             vals = poisoned.iloc[future_slice][col].to_numpy().copy()
             rng.shuffle(vals)
             poisoned.iloc[future_slice, poisoned.columns.get_loc(col)] = vals + 9999.0
 
-        enriched_poisoned, _ = client.enrich_iex_dataframe(poisoned, use_live_api=False)
+        enriched_poisoned = _enrich_full(poisoned)
         feats_poisoned = IEXPriceForecaster.engineer_features(enriched_poisoned)
         pred_poisoned = forecaster.predict_stage_b(forecaster.predict_stage_a(feats_poisoned))
         row_poisoned = pred_poisoned.loc[pred_poisoned["Timestamp"] == target_ts].iloc[0]
@@ -302,6 +333,119 @@ class TestTier1CausalIntegrity(unittest.TestCase):
             "Pred_StageB_RTM_P50",
         ]:
             self.assertEqual(row_clean[pred_col], row_poisoned[pred_col])
+
+
+class TestTier2ContractsAndAblation(unittest.TestCase):
+    """Validates scraper schema/freshness contracts, holiday/fuel features, and seasonal ablation."""
+
+    def test_grid_india_schema_unit_normalization_and_bounds(self) -> None:
+        raw_mw = pd.DataFrame(
+            {
+                "Date": ["2025-07-01", "2025-07-02"],
+                "AllIndia_Peak_Demand_GW": [215000.0, 218000.0],  # MW -> should auto-convert to GW
+                "WR_Peak_Demand_GW": [68000.0, 69500.0],
+                "Thermal_Outage_GW": [32000.0, 31500.0],
+                "Hydro_Reservoir_Pct": [58.0, 60.0],
+                "Coal_Stock_Days": [14.0, 14.2],
+            }
+        )
+        cleaned, report = GridIndiaScraper.validate_grid_india_schema(
+            raw_mw, reference_time=pd.Timestamp("2025-07-02 12:00:00"), max_staleness_hours=48.0
+        )
+        self.assertTrue(report.schema_valid)
+        self.assertTrue(report.units_normalized)
+        self.assertAlmostEqual(cleaned["AllIndia_Peak_Demand_GW"].iloc[0], 215.0)
+
+        # Out-of-bounds outage fails validation
+        bad_bounds = raw_mw.copy()
+        bad_bounds.loc[0, "Thermal_Outage_GW"] = -10.0
+        with self.assertRaises(ScraperValidationError):
+            GridIndiaScraper.validate_grid_india_schema(bad_bounds)
+
+        # Stale feed fails freshness check
+        with self.assertRaises(ScraperValidationError):
+            GridIndiaScraper.validate_grid_india_schema(
+                raw_mw, reference_time=pd.Timestamp("2025-07-10"), max_staleness_hours=48.0
+            )
+
+    def test_iex_snapshot_schema_unit_normalization_and_fallback(self) -> None:
+        raw_mwh = pd.DataFrame(
+            {
+                "Date": ["2025-07-01"] * 4,
+                "Block_Index": [1, 2, 3, 4],
+                "MCP_Rs_kWh": [3500.0, 3400.0, 3300.0, 3200.0],     # Rs./MWh -> Rs./kWh
+                "W2_ACP_Rs_kWh": [3650.0, 3550.0, 3300.0, 3200.0],
+                "Purchase_Bid_GW": [9500.0, 9200.0, 9000.0, 8800.0], # MW -> GW
+                "Sell_Bid_GW": [12000.0, 12100.0, 12300.0, 12500.0],
+                "MCV_GW": [6500.0, 6400.0, 6200.0, 6100.0],
+            }
+        )
+        cleaned, report = IEXMarketSnapshotScraper.validate_iex_snapshot_schema(
+            raw_mwh, reference_time=pd.Timestamp("2025-07-01 12:00:00")
+        )
+        self.assertTrue(report.units_normalized)
+        self.assertAlmostEqual(cleaned["MCP_Rs_kWh"].iloc[0], 3.50)
+        self.assertAlmostEqual(cleaned["Purchase_Bid_GW"].iloc[0], 9.50)
+
+        bad_block = raw_mwh.copy()
+        bad_block.loc[0, "Block_Index"] = 99
+        with self.assertRaises(ScraperValidationError):
+            IEXMarketSnapshotScraper.validate_iex_snapshot_schema(bad_block)
+
+        # Fallback trigger check when live portal unreachable / SPA gated
+        df_syn = _build_synthetic_continuous_iex(num_days=4)
+        enriched, fb_report = IEXMarketSnapshotScraper(cache_path="/tmp/no_w2.csv").enrich_iex_dataframe(
+            df_syn, use_live=False
+        )
+        self.assertTrue(fb_report.fallback_triggered)
+        for col in IEXMarketSnapshotScraper.STAGE_A_FEATURES + IEXMarketSnapshotScraper.STAGE_B_FEATURES:
+            self.assertIn(col, enriched.columns)
+
+    def test_holiday_calendar_and_fuel_proxy_contracts(self) -> None:
+        dates = pd.to_datetime(["2025-01-14", "2025-01-25", "2025-01-26", "2025-01-27", "2025-10-20"])
+        df = pd.DataFrame({"Date": dates})
+        cal_df = IndianHolidayCalendar().enrich_iex_dataframe(df)
+        self.assertEqual(cal_df.loc[0, "Is_Gujarat_Holiday"], 1)  # Uttarayan
+        self.assertEqual(cal_df.loc[1, "Is_Pre_Holiday"], 1)      # Day before Republic Day
+        self.assertEqual(cal_df.loc[2, "Is_National_Holiday"], 1) # Republic Day
+        self.assertEqual(cal_df.loc[3, "Is_Post_Holiday"], 1)     # Day after Republic Day
+        self.assertEqual(cal_df.loc[4, "Is_Diwali_Industrial_Shutdown"], 1)
+
+        fuel_df, fuel_rep = FuelMarginalCostProxy(cache_path="/tmp/no_fuel.csv").enrich_iex_dataframe(df)
+        self.assertTrue(fuel_rep.schema_valid)
+        self.assertTrue((fuel_df["Fuel_Peaker_Marginal_Cost_Rs_kWh"] > 4.0).all())
+
+        bad_fuel = pd.DataFrame(
+            {
+                "Date": ["2025-01-01"],
+                "GERC_FPPPA_Proxy_Rs_kWh": [99.0],  # violates [0.5, 6.0] bounds
+                "Imported_Coal_Cost_Index": [120.0],
+                "Gas_LNG_Peaker_Cost_Rs_kWh": [8.5],
+            }
+        )
+        with self.assertRaises(ScraperValidationError):
+            FuelMarginalCostProxy.validate_fuel_schema(bad_fuel)
+
+    def test_seasonal_ablation_gate_runs_cleanly(self) -> None:
+        df = _build_synthetic_continuous_iex(start="2025-04-01", num_days=30)
+        df, _ = GujaratWeatherClient(
+            cache_path="/tmp/no_k.csv", multi_node_cache_path="/tmp/no_m.csv"
+        ).enrich_iex_dataframe(df, use_live_api=False)
+        df, _ = GridIndiaScraper(cache_path="/tmp/no_gi.csv").enrich_iex_dataframe(df, use_live=False)
+        df, _ = IEXMarketSnapshotScraper(cache_path="/tmp/no_w2.csv").enrich_iex_dataframe(df, use_live=False)
+        df = IndianHolidayCalendar().enrich_iex_dataframe(df)
+        df, _ = FuelMarginalCostProxy(cache_path="/tmp/no_fuel.csv").enrich_iex_dataframe(df)
+
+        seasons = [
+            ("Spring_Test", "2025-04-15", "2025-04-22"),
+            ("LateApr_Test", "2025-04-23", "2025-04-30"),
+        ]
+        res_df, summary = run_seasonal_ablation_gate(
+            df, params={"n_estimators": 20}, seasons=seasons, verbose=False
+        )
+        self.assertEqual(len(res_df), 8)  # 4 tiers x 2 seasons
+        self.assertIn("gate_passed_all_seasons", summary)
+        self.assertGreater(summary["base_avg_pinball"], 0.0)
 
 
 if __name__ == "__main__":

@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gujarat-oa-copilot"
-version = "1.1.0"
-description = "AI-Driven Electricity Market Intelligence & Open Access Bidding Co-Pilot for Gujarat (GERC + IEX DAM/RTM/GDAM + Weather API + Prophet/LSTM/XGBoost Hybrid)"
+version = "2.0.0"
+description = "Industry-Grade Electricity Market Intelligence, Causal Multi-Quantile Forecasting & Open Access Bidding Co-Pilot for Gujarat (GERC + IEX DAM/GDAM/RTM)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
-  {name = "Gujarat OA IEX Co-Pilot Team"}
+  {name = "Arnav Garg"}
 ]
 dependencies = [
   "numpy>=1.26.0",
@@ -19,6 +19,9 @@ dependencies = [
   "xgboost>=2.0.0",
   "torch>=2.1.0",
   "requests>=2.31.0",
+  "beautifulsoup4>=4.12.0",
+  "lxml>=5.0.0",
+  "holidays>=0.58",
   "matplotlib>=3.8.0",
   "jupyter>=1.0.0",
   "nbformat>=5.9.0",

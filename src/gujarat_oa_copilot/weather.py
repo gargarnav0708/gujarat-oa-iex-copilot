@@ -110,6 +110,7 @@ class GujaratWeatherClient:
         "Humidity_Pct",
         "Solar_Radiation_Wm2",
         "Wind_Speed_100m_kmh",
+        "Wind_Direction_100m_Deg",
         "Cloud_Cover_Pct",
     ]
 
@@ -118,16 +119,26 @@ class GujaratWeatherClient:
         "Humidity_Pct",
         "Solar_Radiation_Wm2",
         "Wind_Speed_100m_kmh",
+        "Wind_Direction_100m_Deg",
+        "Wind_U_100m_kmh",
+        "Wind_V_100m_kmh",
         "Cloud_Cover_Pct",
         "Cooling_Degree_Load_Index",
+        "Solar_Zenith_Deg",
+        "Cos_Solar_Zenith",
         "Gujarat_Solar_Gen_Index",
         "Gujarat_Wind_Gen_Index",
         "Gujarat_Total_RE_Index",
         "LoadHub_Temp_C",
         "LoadHub_Humidity_Pct",
+        "LoadHub_Temp_EWMA_24h",
+        "LoadHub_Temp_EWMA_72h",
+        "Temp_Heatwave_Buildup",
         "National_Weighted_Temp_C",
         "National_Weighted_Humidity_Pct",
         "National_Weighted_CDH_Index",
+        "National_Temp_EWMA_24h",
+        "National_Temp_EWMA_72h",
         "Delhi_Temp_C",
         "Mumbai_Temp_C",
         "Chennai_Temp_C",
@@ -142,9 +153,17 @@ class GujaratWeatherClient:
 
     @staticmethod
     def _parse_hourly_payload(payload: Dict[str, Any], suffix: str = "") -> pd.DataFrame:
+        """Parses Open-Meteo hourly JSON payload into standardized meteorological columns."""
         hourly = payload.get("hourly", {})
         if not hourly or "time" not in hourly:
             return pd.DataFrame()
+        n = len(hourly["time"])
+        wind_dir_raw = hourly.get(f"wind_direction_100m{suffix}")
+        wind_dir = (
+            pd.to_numeric(wind_dir_raw, errors="coerce")
+            if wind_dir_raw is not None
+            else pd.Series(np.nan, index=range(n))
+        )
         return pd.DataFrame(
             {
                 "Timestamp": pd.to_datetime(hourly["time"]),
@@ -152,6 +171,7 @@ class GujaratWeatherClient:
                 "Humidity_Pct": pd.to_numeric(hourly.get(f"relative_humidity_2m{suffix}"), errors="coerce"),
                 "Solar_Radiation_Wm2": pd.to_numeric(hourly.get(f"shortwave_radiation{suffix}"), errors="coerce"),
                 "Wind_Speed_100m_kmh": pd.to_numeric(hourly.get(f"wind_speed_100m{suffix}"), errors="coerce"),
+                "Wind_Direction_100m_Deg": wind_dir,
                 "Cloud_Cover_Pct": pd.to_numeric(hourly.get(f"cloud_cover{suffix}"), errors="coerce"),
             }
         ).dropna(subset=["Timestamp"]).sort_values("Timestamp").reset_index(drop=True)
@@ -187,6 +207,7 @@ class GujaratWeatherClient:
                     "relative_humidity_2m_previous_day1,"
                     "shortwave_radiation_previous_day1,"
                     "wind_speed_100m_previous_day1,"
+                    "wind_direction_100m_previous_day1,"
                     "cloud_cover_previous_day1"
                 ),
                 "timezone": "Asia/Kolkata",
@@ -207,7 +228,7 @@ class GujaratWeatherClient:
                         "longitude": lon,
                         "start_date": str(cursor.date()),
                         "end_date": str(chunk_end.date()),
-                        "hourly": "temperature_2m,relative_humidity_2m,shortwave_radiation,wind_speed_100m,cloud_cover",
+                        "hourly": "temperature_2m,relative_humidity_2m,shortwave_radiation,wind_speed_100m,wind_direction_100m,cloud_cover",
                         "timezone": "Asia/Kolkata",
                     }
                     arch_resp = requests.get(self.ARCHIVE_API_URL, params=params_arch, timeout=timeout)
@@ -256,7 +277,7 @@ class GujaratWeatherClient:
             params = {
                 "latitude": meta["lat"],
                 "longitude": meta["lon"],
-                "hourly": "temperature_2m,relative_humidity_2m,shortwave_radiation,wind_speed_100m,cloud_cover",
+                "hourly": "temperature_2m,relative_humidity_2m,shortwave_radiation,wind_speed_100m,wind_direction_100m,cloud_cover",
                 "forecast_days": 7,
                 "timezone": "Asia/Kolkata",
             }
@@ -324,7 +345,59 @@ class GujaratWeatherClient:
             4.0,
             65.0,
         )
-        return df[["Temp_C", "Humidity_Pct", "Solar_Radiation_Wm2", "Wind_Speed_100m_kmh", "Cloud_Cover_Pct"]]
+        # Seasonal monsoon wind direction (SW ~235° in summer/monsoon, NE ~45° in winter)
+        sw_weight = np.exp(-0.5 * ((doy - 195.0) / 55.0) ** 2)
+        base_dir = 45.0 + 190.0 * sw_weight
+        df["Wind_Direction_100m_Deg"] = np.round((base_dir + 18.0 * det_noise) % 360.0, 1)
+        return df[
+            [
+                "Temp_C",
+                "Humidity_Pct",
+                "Solar_Radiation_Wm2",
+                "Wind_Speed_100m_kmh",
+                "Wind_Direction_100m_Deg",
+                "Cloud_Cover_Pct",
+            ]
+        ]
+
+    @staticmethod
+    def _compute_solar_zenith(dates: pd.Series, hours_float: pd.Series, lat_deg: float = 23.4, lon_deg: float = 71.15) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Computes astronomical solar zenith angle (degrees) and cos(zenith) for Gujarat
+        accounting for solar declination, equation of time, and IST meridian offset (82.5°E).
+        """
+        doy = pd.to_datetime(dates).dt.day_of_year.to_numpy(dtype=float)
+        hr = hours_float.to_numpy(dtype=float)
+
+        gamma = 2.0 * np.pi / 365.0 * (doy - 1.0 + (hr - 12.0) / 24.0)
+        decl = (
+            0.006918
+            - 0.399912 * np.cos(gamma)
+            + 0.070257 * np.sin(gamma)
+            - 0.006758 * np.cos(2.0 * gamma)
+            + 0.000907 * np.sin(2.0 * gamma)
+            - 0.002697 * np.cos(3.0 * gamma)
+            + 0.001480 * np.sin(3.0 * gamma)
+        )
+        eq_time_min = 229.18 * (
+            0.000075
+            + 0.001868 * np.cos(gamma)
+            - 0.032077 * np.sin(gamma)
+            - 0.014615 * np.cos(2.0 * gamma)
+            - 0.040849 * np.sin(2.0 * gamma)
+        )
+        # IST is UTC+5:30 -> standard meridian 82.5°E
+        solar_time_min = hr * 60.0 + eq_time_min + 4.0 * (lon_deg - 82.5)
+        hour_angle_rad = np.deg2rad((solar_time_min / 4.0) - 180.0)
+        lat_rad = np.deg2rad(lat_deg)
+
+        cos_zenith = np.clip(
+            np.sin(lat_rad) * np.sin(decl) + np.cos(lat_rad) * np.cos(decl) * np.cos(hour_angle_rad),
+            -1.0,
+            1.0,
+        )
+        zenith_deg = np.rad2deg(np.arccos(cos_zenith))
+        return np.round(zenith_deg, 2), np.round(np.maximum(0.0, cos_zenith), 4)
 
     @staticmethod
     def generate_climatological_weather(dates_and_hours: pd.DataFrame) -> pd.DataFrame:
@@ -336,11 +409,13 @@ class GujaratWeatherClient:
         """
         Computes physical power market signals from multi-node meteorology:
           - Gujarat RE supply indices (`Solar_Radiation_Wm2`, `Wind_Speed_100m_kmh`,
-            `Cloud_Cover_Pct`, `Gujarat_*_Index`) come from Kutch RE Hub (`kutch_re`).
+            `Wind_U_100m_kmh`, `Wind_V_100m_kmh`, `Solar_Zenith_Deg`, `Cos_Solar_Zenith`,
+            `Gujarat_*_Index`) anchored at Kutch RE Hub (`kutch_re`).
           - Gujarat load indices (`Temp_C`, `Humidity_Pct`, `Cooling_Degree_Load_Index`,
-            `LoadHub_*`) come from Ahmedabad GIDC Load Hub (`ahmedabad_load`).
-          - Pan-India weighted demand weather (`National_Weighted_*`) combines
-            Delhi (0.35), Mumbai (0.30), Chennai (0.20), and Ahmedabad (0.15).
+            `LoadHub_Temp_EWMA_24h`, `LoadHub_Temp_EWMA_72h`, `Temp_Heatwave_Buildup`)
+            anchored at Ahmedabad GIDC Load Hub (`ahmedabad_load`).
+          - Pan-India weighted demand weather (`National_Weighted_*`, `National_Temp_EWMA_*`)
+            combining Delhi (0.35), Mumbai (0.30), Chennai (0.20), and Ahmedabad (0.15).
         """
         out = df.copy()
 
@@ -353,6 +428,7 @@ class GujaratWeatherClient:
 
         re_solar = _col("kutch_re", "Solar_Radiation_Wm2")
         re_wind = _col("kutch_re", "Wind_Speed_100m_kmh")
+        re_wind_dir = _col("kutch_re", "Wind_Direction_100m_Deg")
         re_cloud = _col("kutch_re", "Cloud_Cover_Pct")
 
         load_temp = _col("ahmedabad_load", "Temp_C")
@@ -360,11 +436,25 @@ class GujaratWeatherClient:
 
         out["Solar_Radiation_Wm2"] = re_solar
         out["Wind_Speed_100m_kmh"] = re_wind
+        out["Wind_Direction_100m_Deg"] = re_wind_dir
+        wind_rad = np.deg2rad(re_wind_dir.to_numpy(dtype=float))
+        out["Wind_U_100m_kmh"] = np.round(-re_wind.to_numpy(dtype=float) * np.sin(wind_rad), 3)
+        out["Wind_V_100m_kmh"] = np.round(-re_wind.to_numpy(dtype=float) * np.cos(wind_rad), 3)
         out["Cloud_Cover_Pct"] = re_cloud
         out["Temp_C"] = load_temp
         out["Humidity_Pct"] = load_hum
         out["LoadHub_Temp_C"] = load_temp
         out["LoadHub_Humidity_Pct"] = load_hum
+
+        if "Date" in out.columns and "Hour_Float" in out.columns:
+            zenith_deg, cos_zenith = cls._compute_solar_zenith(out["Date"], out["Hour_Float"])
+        else:
+            ts = pd.to_datetime(out["Timestamp"])
+            zenith_deg, cos_zenith = cls._compute_solar_zenith(
+                ts.dt.normalize(), ts.dt.hour + ts.dt.minute / 60.0
+            )
+        out["Solar_Zenith_Deg"] = zenith_deg
+        out["Cos_Solar_Zenith"] = cos_zenith
 
         out["Cooling_Degree_Load_Index"] = np.round(
             np.maximum(0.0, load_temp - 24.0) + 0.04 * np.maximum(0.0, load_hum - 60.0),
@@ -394,6 +484,23 @@ class GujaratWeatherClient:
         out["National_Weighted_Temp_C"] = np.round(nat_temp, 2)
         out["National_Weighted_Humidity_Pct"] = np.round(nat_hum, 2)
         out["National_Weighted_CDH_Index"] = np.round(nat_cdh, 3)
+
+        # Strictly causal backward-looking 24h (96 blocks) and 72h (288 blocks) thermal inertia EWMAs
+        out["LoadHub_Temp_EWMA_24h"] = np.round(
+            out["LoadHub_Temp_C"].ewm(span=96, adjust=False).mean(), 2
+        )
+        out["LoadHub_Temp_EWMA_72h"] = np.round(
+            out["LoadHub_Temp_C"].ewm(span=288, adjust=False).mean(), 2
+        )
+        out["Temp_Heatwave_Buildup"] = np.round(
+            out["LoadHub_Temp_C"] - out["LoadHub_Temp_EWMA_72h"], 2
+        )
+        out["National_Temp_EWMA_24h"] = np.round(
+            out["National_Weighted_Temp_C"].ewm(span=96, adjust=False).mean(), 2
+        )
+        out["National_Temp_EWMA_72h"] = np.round(
+            out["National_Weighted_Temp_C"].ewm(span=288, adjust=False).mean(), 2
+        )
 
         out["Delhi_Temp_C"] = _col("delhi_load", "Temp_C")
         out["Mumbai_Temp_C"] = _col("mumbai_load", "Temp_C")
@@ -461,10 +568,15 @@ class GujaratWeatherClient:
                 )
                 node_sources[node_name] = "cached_multi_node_nwp_csv"
 
-            # 2. Check legacy Kutch cache
+            # 2. Check legacy Kutch cache (supports 5-col legacy CSV; Wind_Direction filled via climatology)
+            legacy_kutch_cols = ["Temp_C", "Humidity_Pct", "Solar_Radiation_Wm2", "Wind_Speed_100m_kmh", "Cloud_Cover_Pct"]
             if node_hourly is None and node_name == "kutch_re" and kutch_cache is not None:
-                if all(c in kutch_cache.columns for c in self.BASE_VARS):
-                    node_hourly = kutch_cache[["Timestamp"] + self.BASE_VARS].copy()
+                if all(c in kutch_cache.columns for c in legacy_kutch_cols):
+                    node_hourly = kutch_cache[["Timestamp"] + legacy_kutch_cols].copy()
+                    if "Wind_Direction_100m_Deg" in kutch_cache.columns:
+                        node_hourly["Wind_Direction_100m_Deg"] = kutch_cache["Wind_Direction_100m_Deg"]
+                    else:
+                        node_hourly["Wind_Direction_100m_Deg"] = np.nan
                     node_sources[node_name] = "cached_kutch_open_meteo_csv"
 
             # 3. Query Open-Meteo Previous Runs NWP API if enabled

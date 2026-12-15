@@ -8,8 +8,18 @@ from typing import Dict, Any
 
 
 def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> str:
-    """Writes an interactive Chart.js HTML report for the Gujarat OA AI Co-Pilot demo."""
+    """
+    Generates a self-contained interactive Chart.js HTML dashboard from simulation results.
+
+    Reads dynamic backtest window counts, scenario KPIs, and 24-hour trace data from
+    `results` and writes the compiled HTML report to `output_html_path`.
+    """
     os.makedirs(os.path.dirname(os.path.abspath(output_html_path)), exist_ok=True)
+    ml = results.get("ml_metrics", {})
+    test_blocks = f"{ml.get('test_blocks', 0):,}"
+    train_blocks = f"{ml.get('train_blocks', 0):,}"
+    test_span = f"{ml.get('test_start', '')} to {ml.get('test_end', '')}"
+    demo_date = results.get("demo_day", {}).get("date", "Demo Day")
     data_json = json.dumps(results)
 
     html = f"""<!DOCTYPE html>
@@ -108,7 +118,7 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
   <header>
     <div>
       <h1>⚡ Gujarat Open Access (GERC) + IEX AI Bidding Co-Pilot</h1>
-      <div class="subtitle">Backtested across 11,616 15-min blocks (Jun–Sep 2025) • Trained on 83,966 blocks (2023–2025) from IEXInsiderMCP</div>
+      <div class="subtitle">Backtested across {test_blocks} 15-min blocks ({test_span}) • Trained on {train_blocks} blocks from IEXInsiderMCP</div>
     </div>
     <div class="controls">
       <label for="scenarioSelect" style="font-size:0.85rem;color:var(--muted);">Regulatory Profile:</label>
@@ -145,7 +155,7 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
 
   <div class="charts-grid">
     <div class="card">
-      <div class="chart-title">24-Hour Demo Trace (2025-07-20): Landed OA Cost vs. DISCOM ToU Tariff & AI Effective Rate</div>
+      <div class="chart-title">24-Hour Demo Trace ({demo_date}): Landed OA Cost vs. DISCOM ToU Tariff & AI Effective Rate</div>
       <canvas id="hourlyChart" height="145"></canvas>
     </div>
     <div class="card">
@@ -155,7 +165,7 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
   </div>
 
   <div class="card">
-    <div class="chart-title">Hour-by-Hour Co-Pilot Bidding & Load Shift Schedule (Demo Day: 2025-07-20, 66 kV EHV Profile)</div>
+    <div class="chart-title">Hour-by-Hour Co-Pilot Bidding & Load Shift Schedule (Demo Day: {demo_date}, 66 kV EHV Profile)</div>
     <div style="overflow-x:auto;">
       <table>
         <thead>

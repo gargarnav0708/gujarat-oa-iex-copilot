@@ -15,7 +15,6 @@ DEFAULT_CSV_PATHS = [
     os.path.join(_PACKAGE_ROOT, "IEXInsiderMCP", "IEX_Market_Data.csv"),
     os.path.join(os.getcwd(), "data", "IEX_Market_Data.csv"),
     os.path.join(os.getcwd(), "IEXInsiderMCP", "IEX_Market_Data.csv"),
-    "/Users/herr_ag98/.gemini/antigravity/scratch/gujarat-oa-iex-copilot/data/IEX_Market_Data.csv",
 ]
 
 

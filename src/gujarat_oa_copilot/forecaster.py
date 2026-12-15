@@ -68,6 +68,12 @@ class IEXPriceForecaster:
         "DAM_MCP",
         "GDAM_MCP",
         "RTM_MCP",
+        "W2_ACP",
+        "W2_Congestion_Spread",
+        "Bid_Buy_Sell_Ratio",
+        "Bid_Clearing_Ratio",
+        "Bid_Unmet_Demand_Ratio",
+        "Bid_Curve_Curvature",
         "DAM_IEX_Demand",
         "DAM_IEX_Supply",
         "GDAM_IEX_Demand",
@@ -90,25 +96,72 @@ class IEXPriceForecaster:
         "Humidity_Pct",
         "Solar_Radiation_Wm2",
         "Wind_Speed_100m_kmh",
+        "Wind_Direction_100m_Deg",
+        "Wind_U_100m_kmh",
+        "Wind_V_100m_kmh",
         "Cloud_Cover_Pct",
         "Cooling_Degree_Load_Index",
+        "Solar_Zenith_Deg",
+        "Cos_Solar_Zenith",
         "Gujarat_Solar_Gen_Index",
         "Gujarat_Wind_Gen_Index",
         "Gujarat_Total_RE_Index",
         "LoadHub_Temp_C",
         "LoadHub_Humidity_Pct",
+        "LoadHub_Temp_EWMA_24h",
+        "LoadHub_Temp_EWMA_72h",
+        "Temp_Heatwave_Buildup",
         "National_Weighted_Temp_C",
         "National_Weighted_Humidity_Pct",
         "National_Weighted_CDH_Index",
+        "National_Temp_EWMA_24h",
+        "National_Temp_EWMA_72h",
         "Delhi_Temp_C",
         "Mumbai_Temp_C",
         "Chennai_Temp_C",
+    ]
+
+    CALENDAR_FEATURES = [
+        "Is_National_Holiday",
+        "Is_Gujarat_Holiday",
+        "Is_Any_Holiday",
+        "Is_Pre_Holiday",
+        "Is_Post_Holiday",
+        "Is_Bridge_Day",
+        "Is_Diwali_Industrial_Shutdown",
+    ]
+
+    GRID_INDIA_STAGE_A_FEATURES = [
+        "AllIndia_Peak_Demand_GW_Lag2d",
+        "WR_Peak_Demand_GW_Lag2d",
+        "Thermal_Outage_GW_Lag2d",
+        "Hydro_Reservoir_Pct",
+        "Coal_Stock_Days",
+    ]
+
+    IEX_MICROSTRUCTURE_STAGE_A_FEATURES = [
+        "W2_Congestion_Spread_Lag2d",
+        "Bid_Buy_Sell_Ratio_Lag2d",
+        "Bid_Clearing_Ratio_Lag2d",
+        "Bid_Unmet_Demand_Ratio_Lag2d",
+        "Bid_Curve_Curvature_Lag2d",
+    ]
+
+    FUEL_STAGE_A_FEATURES = [
+        "GERC_FPPPA_Proxy_Rs_kWh",
+        "Imported_Coal_Cost_Index",
+        "Gas_LNG_Peaker_Cost_Rs_kWh",
+        "Fuel_Peaker_Marginal_Cost_Rs_kWh",
     ]
 
     STAGE_B_INTRADAY_FEATURES = [
         "DAM_MCP",
         "DAM_IEX_Demand",
         "DAM_IEX_Supply",
+        "W2_Congestion_Spread",
+        "Bid_Clearing_Ratio",
+        "Bid_Unmet_Demand_Ratio",
+        "Bid_Curve_Curvature",
         "RTM_MCP_Roll7d_Block_Lag1d",
         "RTM_MCP_Intraday_Lag6",
         "RTM_MCP_Intraday_Lag8",
@@ -129,6 +182,7 @@ class IEXPriceForecaster:
     }
 
     def __init__(self, params: Dict[str, Any] | None = None):
+        """Initializes Stage A (DAM/GDAM/RTM) and Stage B (Intraday RTM) XGBoost models."""
         cfg = {**self.DEFAULT_PARAMS, **(params or {})}
         self.best_params: Dict[str, Any] = cfg
         self.tuning_history: List[Dict[str, Any]] = []
@@ -136,12 +190,12 @@ class IEXPriceForecaster:
         self.active_stage_a_features: List[str] = []
         self.active_stage_a_rtm_features: List[str] = []
         self.active_stage_b_rtm_features: List[str] = []
-        # Backward-compatible aliases
         self.active_dam_features: List[str] = []
         self.active_rtm_features: List[str] = []
         self.has_gdam: bool = False
 
     def _init_models(self, cfg: Dict[str, Any]) -> None:
+        """Instantiates fresh XGBRegressor objects for Stage A quantiles and Stage B RTM."""
         common = {
             "n_estimators": int(cfg.get("n_estimators", 280)),
             "max_depth": int(cfg.get("max_depth", 6)),
@@ -173,6 +227,10 @@ class IEXPriceForecaster:
 
     @staticmethod
     def _ensure_timestamp_and_continuity(df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Ensures `Timestamp` exists, sorts chronologically, and asserts a gap-free
+        15-minute calendar grid so `.shift()` corresponds to exact clock intervals.
+        """
         data = df.copy()
         if "Timestamp" not in data.columns:
             data["Date"] = pd.to_datetime(data["Date"]).dt.normalize()
@@ -282,13 +340,30 @@ class IEXPriceForecaster:
         return data
 
     def _resolve_feature_sets(
-        self, feat_df: pd.DataFrame, extra_features: List[str] | None = None
+        self,
+        feat_df: pd.DataFrame,
+        extra_features: List[str] | None = None,
+        feature_override: List[str] | None = None,
     ) -> Tuple[List[str], List[str], List[str]]:
-        available_weather = [c for c in self.WEATHER_FEATURES if c in feat_df.columns]
-        gdam_lags = [c for c in self.OPTIONAL_GDAM_STAGE_A_FEATURES if c in feat_df.columns]
-        extra = [c for c in (extra_features or []) if c in feat_df.columns]
+        """
+        Resolves active Stage A (D-1 11:00 AM) and Stage B (T-1.5h Intraday) feature lists
+        from columns present in `feat_df`, enforcing the Stage A zero-leakage contract.
+        """
+        if feature_override is not None:
+            stage_a_feats = [c for c in feature_override if c in feat_df.columns]
+        else:
+            tier2_pool = (
+                self.OPTIONAL_GDAM_STAGE_A_FEATURES
+                + self.WEATHER_FEATURES
+                + self.CALENDAR_FEATURES
+                + self.GRID_INDIA_STAGE_A_FEATURES
+                + self.IEX_MICROSTRUCTURE_STAGE_A_FEATURES
+                + self.FUEL_STAGE_A_FEATURES
+            )
+            available_tier2 = [c for c in tier2_pool if c in feat_df.columns]
+            extra = [c for c in (extra_features or []) if c in feat_df.columns]
+            stage_a_feats = list(dict.fromkeys(self.BASE_STAGE_A_FEATURES + available_tier2 + extra))
 
-        stage_a_feats = self.BASE_STAGE_A_FEATURES + gdam_lags + available_weather + extra
         forbidden_overlap = set(stage_a_feats).intersection(self.FORBIDDEN_STAGE_A_FEATURES)
         if forbidden_overlap:
             raise ValueError(f"Stage A feature contract violated; forbidden features found: {sorted(forbidden_overlap)}")
@@ -403,6 +478,7 @@ class IEXPriceForecaster:
 
     @staticmethod
     def _enforce_non_crossing(p25: np.ndarray, p50: np.ndarray, p75: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Applies monotonic rearrangement so P25 <= P50 <= P75 holds on every 15-min block."""
         stacked = np.sort(np.vstack([p25, p50, p75]), axis=0)
         return stacked[0], stacked[1], stacked[2]
 
@@ -410,7 +486,9 @@ class IEXPriceForecaster:
         self,
         df: pd.DataFrame,
         split_date: str = "2025-06-01",
+        end_date: str | None = None,
         extra_features: List[str] | None = None,
+        feature_override: List[str] | None = None,
         tune: bool = False,
         n_trials: int = 10,
     ) -> Tuple[pd.DataFrame, pd.DataFrame, float | None]:
@@ -420,7 +498,7 @@ class IEXPriceForecaster:
         """
         feat_df = self.engineer_features(df)
         stage_a_feats, stage_a_rtm_feats, stage_b_rtm_feats = self._resolve_feature_sets(
-            feat_df, extra_features=extra_features
+            feat_df, extra_features=extra_features, feature_override=feature_override
         )
         self.active_stage_a_features = stage_a_feats
         self.active_stage_a_rtm_features = stage_a_rtm_feats
@@ -444,6 +522,8 @@ class IEXPriceForecaster:
         cutoff = pd.Timestamp(split_date)
         train_df = clean[clean["Date"] < cutoff].copy()
         test_df = clean[clean["Date"] >= cutoff].copy()
+        if end_date is not None:
+            test_df = test_df[test_df["Date"] <= pd.Timestamp(end_date)].copy()
 
         cv_pinball_loss = None
         if tune:
@@ -519,7 +599,9 @@ class IEXPriceForecaster:
         self,
         df: pd.DataFrame,
         split_date: str = "2025-06-01",
+        end_date: str | None = None,
         extra_features: List[str] | None = None,
+        feature_override: List[str] | None = None,
         tune: bool = False,
         n_trials: int = 10,
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
@@ -529,7 +611,9 @@ class IEXPriceForecaster:
         train_df, test_df, cv_pinball_loss = self.fit(
             df,
             split_date=split_date,
+            end_date=end_date,
             extra_features=extra_features,
+            feature_override=feature_override,
             tune=tune,
             n_trials=n_trials,
         )
