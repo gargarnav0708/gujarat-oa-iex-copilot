@@ -87,20 +87,22 @@ def main() -> None:
         f"({df_all['Date'].min().date()} to {df_all['Date'].max().date()})."
     )
 
-    print("\n[2/5] Integrating Gujarat Weather & Renewable Signals (Open-Meteo API: Kutch RE Hub)...")
+    print("\n[2/5] Integrating Multi-Node Indian NWP Weather & RE Signals (Open-Meteo Previous Runs / Cache)...")
     weather_client = GujaratWeatherClient()
     df_all, weather_meta = weather_client.enrich_iex_dataframe(
         df_all, use_live_api=not args.no_live_weather
     )
     print(f"      Weather Source  : {weather_meta['weather_source']}")
     print(f"      RE Hub Location : {weather_meta['re_hub_coordinates']}")
+    print(f"      Load Hub        : {weather_meta['load_hub_coordinates']} + {weather_meta['pan_india_nodes']}")
     print(
-        f"      Gujarat Averages: Temp {weather_meta['avg_temp_c']}°C | "
+        f"      Averages        : Gujarat Load {weather_meta['avg_temp_c']}°C | "
+        f"National Weighted {weather_meta['avg_national_temp_c']}°C | "
         f"Solar GHI {weather_meta['avg_solar_wm2']} W/m² | "
         f"100m Wind {weather_meta['avg_wind_100m_kmh']} km/h"
     )
 
-    print("\n[3/5] Training Weather-Aware Multi-Quantile XGBoost Forecasters (DAM P25/P50/P75 & RTM P50)...")
+    print("\n[3/5] Training Strict Two-Stage Causal Forecasters (Stage A DAM/GDAM/RTM & Stage B Intraday RTM)...")
     if args.tune:
         print(f"      Running Walk-Forward TimeSeriesSplit (gap=192 blocks) Tuning ({args.tune_trials} trials)...")
     forecaster = IEXPriceForecaster()
@@ -109,15 +111,20 @@ def main() -> None:
     )
     print(
         f"      Backtest Window : {ml_metrics['test_start']} to {ml_metrics['test_end']} "
-        f"({ml_metrics['test_blocks']:,} blocks | {ml_metrics['num_dam_features']} features)"
+        f"({ml_metrics['test_blocks']:,} blocks | Stage A: {ml_metrics['num_stage_a_features']} feats, "
+        f"Stage B: {ml_metrics['num_stage_b_rtm_features']} feats)"
     )
     print(f"      Active Params   : {ml_metrics['best_hyperparameters']}")
     print(
         f"      DAM MAE         : ₹{ml_metrics['dam_mae_rs_kwh']:.3f}/kWh | "
+        f"GDAM MAE: ₹{ml_metrics['gdam_mae_rs_kwh']:.3f}/kWh | "
         f"Pinball (P25/P50/P75): {ml_metrics['dam_pinball_p25']:.3f} / {ml_metrics['dam_pinball_p50']:.3f} / {ml_metrics['dam_pinball_p75']:.3f} | "
         f"P75 Clearance: {ml_metrics['p75_clearance_reliability_pct']:.1f}%"
     )
-    print(f"      RTM MAE         : ₹{ml_metrics['rtm_mae_rs_kwh']:.3f}/kWh")
+    print(
+        f"      RTM MAE         : Stage A (D-1 11AM) ₹{ml_metrics['stage_a_rtm_mae_rs_kwh']:.3f}/kWh | "
+        f"Stage B (Intraday T-1.5h) ₹{ml_metrics['stage_b_rtm_mae_rs_kwh']:.3f}/kWh"
+    )
 
     print("\n[4/5] Simulating Gujarat (GERC) Open Access bidding & load shifting...")
     gerc = GERCConfig()

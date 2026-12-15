@@ -32,10 +32,12 @@ def resolve_data_path(csv_path: str | None = None) -> str:
     )
 
 
-def load_iex_dataset(csv_path: str | None = None) -> pd.DataFrame:
+def load_iex_dataset(csv_path: str | None = None, reindex_calendar: bool = True) -> pd.DataFrame:
     """
-    Loads IEX_Market_Data.csv (289,214 records across DAM, RTM, GDAM) and pivots
-    into synchronized 15-minute blocks with DAM, RTM, and GDAM prices, demand, and supply.
+    Loads IEX_Market_Data.csv (289,214 records across DAM, RTM, GDAM), pivots
+    into synchronized 15-minute blocks with DAM, RTM, and GDAM prices, demand, and supply,
+    and optionally reindexes onto a complete, continuous 15-minute calendar grid so
+    rolling and lag shifts correspond to exact calendar intervals (never row shifts across gaps).
     """
     resolved_path = resolve_data_path(csv_path)
     df = pd.read_csv(resolved_path, low_memory=False)
@@ -64,14 +66,36 @@ def load_iex_dataset(csv_path: str | None = None) -> pd.DataFrame:
     )
     df = df.dropna(subset=["Hour_Float"]).copy()
     df["Block_Index"] = (df["Hour_Float"] * 4).round().astype(int) + 1  # 1 to 96
+    df["Timestamp"] = df["Date"].dt.normalize() + pd.to_timedelta(
+        (df["Block_Index"] - 1) * 15, unit="min"
+    )
 
     piv = df.pivot_table(
-        index=["Date", "Block_Index", "Hour_Float"],
+        index="Timestamp",
         columns="TYPE",
         values=["MCP (Rs./kWh)", "IEX_Demand (GW)", "IEX_Supply (GW)", "MCV (GW)"],
         aggfunc="mean",
     )
     piv.columns = [f"{col[1]}_{col[0].split(' ')[0]}" for col in piv.columns]
-    piv = piv.reset_index().sort_values(["Date", "Block_Index"]).reset_index(drop=True)
-    piv = piv.dropna(subset=["DAM_MCP", "RTM_MCP"]).reset_index(drop=True)
-    return piv
+    piv = piv.sort_index()
+
+    if reindex_calendar and not piv.empty:
+        full_index = pd.date_range(
+            start=piv.index.min(),
+            end=piv.index.max(),
+            freq="15min",
+            name="Timestamp",
+        )
+        piv = piv.reindex(full_index)
+
+    piv = piv.reset_index()
+    piv["Date"] = piv["Timestamp"].dt.normalize()
+    piv["Hour_Float"] = (
+        piv["Timestamp"].dt.hour + piv["Timestamp"].dt.minute / 60.0
+    )
+    piv["Block_Index"] = (piv["Hour_Float"] * 4).round().astype(int) + 1  # 1 to 96
+
+    # Reorder key calendar columns first
+    lead_cols = ["Timestamp", "Date", "Block_Index", "Hour_Float"]
+    other_cols = [c for c in piv.columns if c not in lead_cols]
+    return piv[lead_cols + other_cols]

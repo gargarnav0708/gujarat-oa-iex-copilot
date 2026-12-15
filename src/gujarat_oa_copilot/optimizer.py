@@ -3,8 +3,8 @@ Gujarat Open Access Bidding & Flexible Load Shifting Optimizer.
 Simulates 4 distinct procurement strategies across 15-minute blocks:
   - Strategy 0: 100% DISCOM Default (HTP-I Tariff + FPPPA + ToU Peak/Solar)
   - Strategy 1: Naive Rule-of-Thumb OA Bidding (Static cap, 09:00-17:00)
-  - Strategy 2: AI Co-Pilot Laddered Bidding + DAM/RTM Arbitrage
-  - Strategy 3: AI Co-Pilot + Automated Flexible Load Shifting (Evening Peak -> Midday Solar Dip)
+  - Strategy 2: Causal AI Co-Pilot Laddered Bidding + Stage A/B DAM(or GDAM)/RTM Arbitrage
+  - Strategy 3: Causal AI Co-Pilot + Automated Flexible Load Shifting (Evening Peak -> Midday Solar Dip)
 """
 
 from typing import Dict, Any, Tuple
@@ -26,16 +26,40 @@ class GujaratOABiddingSimulator:
         """Runs the 4-strategy comparison for a specific Gujarat OA connection mode."""
         active_mode = mode or self.consumer.oa_mode
         mode_str = active_mode.value if isinstance(active_mode, OAMode) else str(active_mode)
+        is_green_oa = mode_str == OAMode.HT_11_33KV_GREEN_CAPTIVE.value
 
         df = test_df.copy()
         block_hours = 0.25  # 15-minute block
+
+        # Select primary Day-Ahead market (GDAM for Green OA when available, else DAM)
+        if is_green_oa and "GDAM_MCP" in df.columns:
+            da_actual_mcp = df["GDAM_MCP"].fillna(df["DAM_MCP"])
+            da_market_label = "GDAM"
+            pred_da_p25 = df["Pred_GDAM_P25"] if "Pred_GDAM_P25" in df.columns else df["Pred_DAM_P25"]
+            pred_da_p50 = df["Pred_GDAM_P50"] if "Pred_GDAM_P50" in df.columns else df["Pred_DAM_P50"]
+            pred_da_p75 = df["Pred_GDAM_P75"] if "Pred_GDAM_P75" in df.columns else df["Pred_DAM_P75"]
+        else:
+            da_actual_mcp = df["DAM_MCP"]
+            da_market_label = "DAM"
+            pred_da_p25 = df["Pred_DAM_P25"]
+            pred_da_p50 = df["Pred_DAM_P50"]
+            pred_da_p75 = df["Pred_DAM_P75"]
+
+        # Causal Stage A (D-1 11:00 AM) vs Stage B (T-1.5h) RTM signals
+        pred_stage_a_rtm = (
+            df["Pred_StageA_RTM_P50"] if "Pred_StageA_RTM_P50" in df.columns else df["Pred_RTM_P50"]
+        )
+        pred_stage_b_rtm = (
+            df["Pred_StageB_RTM_P50"] if "Pred_StageB_RTM_P50" in df.columns else df["Pred_RTM_P50"]
+        )
 
         # 1. Regulatory Tariff & Breakeven Calculations
         df["DISCOM_Rate"] = df["Hour_Float"].apply(self.gerc.get_discom_variable_tariff)
         df["Breakeven_MCP"] = df["DISCOM_Rate"].apply(
             lambda r: self.gerc.get_breakeven_mcp(r, mode=active_mode)
         )
-        df["DAM_Landed_Cost"] = df["DAM_MCP"].apply(
+        df["DA_MCP_Used"] = da_actual_mcp
+        df["DAM_Landed_Cost"] = da_actual_mcp.apply(
             lambda m: self.gerc.get_oa_landed_cost(m, mode=active_mode)
         )
         df["RTM_Landed_Cost"] = df["RTM_MCP"].apply(
@@ -50,7 +74,7 @@ class GujaratOABiddingSimulator:
         # --- Strategy 1: Naive Human / Trader Fixed-Cap Bidding ---
         naive_bid_cap = 3.60
         in_day_window = (df["Hour_Float"] >= 9.0) & (df["Hour_Float"] < 17.0)
-        naive_clears_dam = in_day_window & (df["DAM_MCP"] <= naive_bid_cap)
+        naive_clears_dam = in_day_window & (da_actual_mcp <= naive_bid_cap)
         naive_rtm_try = in_day_window & (~naive_clears_dam) & (df["RTM_MCP"] <= 4.20)
         df["Rate_S1_Naive"] = np.where(
             naive_clears_dam,
@@ -59,18 +83,24 @@ class GujaratOABiddingSimulator:
         )
         df["Cost_S1_Naive"] = df["Standard_Load_kWh"] * df["Rate_S1_Naive"]
 
-        # --- Strategy 2: AI Co-Pilot Laddered Bidding + DAM/RTM Arbitrage ---
+        # --- Strategy 2: Causal Stage A/B AI Co-Pilot Bidding + Arbitrage ---
         bid_ceiling = np.maximum(0.0, df["Breakeven_MCP"] - 0.02)
-        rtm_arbitrage_signal = (df["Pred_RTM_P50"] < (df["Pred_DAM_P50"] - 0.25)) & (
-            df["Pred_RTM_P50"] < bid_ceiling
+
+        # Stage A (D-1 11:00 AM): Decide pre-DAM holdback using Stage A Expected RTM ONLY
+        rtm_arbitrage_signal = (pred_stage_a_rtm < (pred_da_p50 - 0.25)) & (
+            pred_stage_a_rtm < bid_ceiling
         )
-        dam_share = np.where(rtm_arbitrage_signal, 0.50, 1.00)
+        # Skip DA bid if even the P25 quantile is strictly above breakeven (zero expected clearance)
+        submit_da_bid = pred_da_p25 <= (bid_ceiling + 0.50)
+        dam_share = np.where(submit_da_bid, np.where(rtm_arbitrage_signal, 0.50, 1.00), 0.0)
 
-        dam_clears = df["DAM_MCP"] <= bid_ceiling
-        rtm_clears = df["RTM_MCP"] <= bid_ceiling
-
+        dam_clears = submit_da_bid & (da_actual_mcp <= bid_ceiling)
         cleared_dam_share = np.where(dam_clears, dam_share, 0.0)
         remaining_for_rtm = 1.0 - cleared_dam_share
+
+        # Stage B (T-1.5h before delivery): Submit RTM bid capped at bid_ceiling
+        submit_rtm_bid = pred_stage_b_rtm <= (bid_ceiling + 0.50)
+        rtm_clears = submit_rtm_bid & (df["RTM_MCP"] <= bid_ceiling)
         cleared_rtm_share = np.where(rtm_clears, remaining_for_rtm, 0.0)
         discom_fallback_share = 1.0 - cleared_dam_share - cleared_rtm_share
 
@@ -83,8 +113,11 @@ class GujaratOABiddingSimulator:
         df["OA_Share_S2"] = cleared_dam_share + cleared_rtm_share
         df["DAM_Share_S2"] = cleared_dam_share
         df["RTM_Share_S2"] = cleared_rtm_share
+        df["Pred_DA_P50_Used"] = pred_da_p50
+        df["Pred_DA_P75_Used"] = pred_da_p75
 
         # --- Strategy 3: AI Co-Pilot + Flexible Load Shifting ---
+        # Shiftable blocks are scheduled at D-1 using Stage A predicted DA prices (Pred_DA_P50_Used)
         df["Shifted_Load_kWh"] = df["Standard_Load_kWh"].copy()
         shift_kwh_per_block = self.consumer.flex_load_mw * 1000.0 * block_hours
 
@@ -96,7 +129,7 @@ class GujaratOABiddingSimulator:
             ].index
             candidate_idx = (
                 day_group[(day_group["Hour_Float"] >= 10.0) & (day_group["Hour_Float"] < 17.0)]
-                .sort_values("Pred_DAM_P50")
+                .sort_values("Pred_DA_P50_Used")
                 .index[: len(evening_peak_idx)]
             )
             if len(evening_peak_idx) == len(candidate_idx):
@@ -118,6 +151,7 @@ class GujaratOABiddingSimulator:
 
         summary = {
             "mode": mode_str,
+            "day_ahead_market_used": da_market_label,
             "regulatory_stack": self.gerc.get_cost_stack_breakdown(active_mode),
             "num_days": int(num_days),
             "total_mu": round(float(total_kwh / 1e6), 3),
