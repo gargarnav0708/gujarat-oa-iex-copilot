@@ -8,3 +8,6 @@ build/
 .venv/
 venv/
 .DS_Store
+*.duckdb
+*.duckdb.wal
+outputs/audit_parquet/

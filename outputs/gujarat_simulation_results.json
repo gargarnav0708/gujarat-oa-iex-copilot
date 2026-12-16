@@ -5,6 +5,11 @@
     "flex_load_mw": 1.0,
     "total_avg_load_mw": 5.0
   },
+  "tariff_order": {
+    "fiscal_year": "FY2025-26",
+    "tariff_version": "GERC_HTP_I_FY2025_26",
+    "tariff_hash": "545cf883fc4b"
+  },
   "weather_metadata": {
     "weather_source": "hybrid_cached_nwp_plus_climatology",
     "node_sources": {
@@ -187,6 +192,8 @@
       "mode": "66kV_Standard_OA",
       "day_ahead_market_used": "DAM",
       "regulatory_stack": {
+        "tariff_version": "GERC_HTP_I_FY2025_26",
+        "tariff_hash": "545cf883fc4b",
         "mode": "66kV_Standard_OA",
         "net_delivery_factor": 0.9356,
         "effective_loss_pct": 6.44,
@@ -234,6 +241,8 @@
       "mode": "11_33kV_Standard_OA",
       "day_ahead_market_used": "DAM",
       "regulatory_stack": {
+        "tariff_version": "GERC_HTP_I_FY2025_26",
+        "tariff_hash": "545cf883fc4b",
         "mode": "11_33kV_Standard_OA",
         "net_delivery_factor": 0.8654,
         "effective_loss_pct": 13.46,
@@ -281,6 +290,8 @@
       "mode": "11_33kV_Green_Captive_Blend",
       "day_ahead_market_used": "GDAM",
       "regulatory_stack": {
+        "tariff_version": "GERC_HTP_I_FY2025_26",
+        "tariff_hash": "545cf883fc4b",
         "mode": "11_33kV_Green_Captive_Blend",
         "net_delivery_factor": 0.8654,
         "effective_loss_pct": 13.46,
@@ -808,6 +819,91 @@
         "Pred_DAM_P90": 10.16,
         "Holdback_Frac": 0.0
       }
+    ]
+  },
+  "tier4_ops": {
+    "tariff_version": "GERC_HTP_I_FY2025_26",
+    "tariff_hash": "545cf883fc4b",
+    "demo_bid_exports": {
+      "bid_csv": "outputs/bid_sheets/iex_bid_sheet_2025-07-20_66kV_Standard_OA.csv",
+      "bid_json": "outputs/bid_sheets/iex_bid_sheet_2025-07-20_66kV_Standard_OA.json",
+      "plant_schedule_csv": "outputs/bid_sheets/plant_shift_schedule_2025-07-20_66kV_Standard_OA.csv"
+    },
+    "demo_sldc_confirmation": {
+      "run_id": "run_ca70d0086c",
+      "delivery_date": "2025-07-20",
+      "oa_mode": "66kV_Standard_OA",
+      "market": "DAM",
+      "confirmed_at_ist": "2025-07-19 15:00:00",
+      "total_scheduled_mwh": 120.0,
+      "da_cleared_mwh": 61.75,
+      "residual_rtm_or_discom_mwh": 58.25,
+      "blocks_cleared_count": 48,
+      "confirmation_json": "outputs/bid_sheets/sldc_confirmation_2025-07-20_66kV_Standard_OA.json"
+    },
+    "latest_drift": {
+      "window_end_date": "2025-09-29",
+      "window_blocks": 672,
+      "rolling_7d_dam_mae": 0.6001,
+      "w2_congestion_freq_pct": 9.82,
+      "cov50_empirical": 0.5312,
+      "cov50_drift": 0.0312,
+      "cov80_empirical": 0.8051,
+      "cov80_drift": 0.0051,
+      "feature_psi": {
+        "Temp_C": 1.9363,
+        "Solar_Radiation_Wm2": 0.0082,
+        "National_Weighted_CDH_Index": 2.2915,
+        "Bid_Buy_Sell_Ratio_Lag2d": 0.5971
+      },
+      "max_feature_psi": 2.2915,
+      "alert_triggered": true,
+      "notes": "Max_PSI=2.292>0.25"
+    },
+    "pnl_attribution": {
+      "blocks_attributed": 11612,
+      "baseline_discom_invoice_lakhs": 1080.772,
+      "simulated_expected_cost_lakhs": 956.357,
+      "forecast_error_cost_lakhs": -9.716,
+      "volume_variance_cost_lakhs": 0.0,
+      "dsm_deviation_penalty_lakhs": 0.0,
+      "realized_total_invoice_lakhs": 946.641,
+      "net_realized_savings_vs_discom_lakhs": 134.13,
+      "realized_savings_pct": 12.41,
+      "accounting_identity_residual_rs": 0.0
+    },
+    "shadow_replay": {
+      "days_replayed": 90,
+      "blocks_replayed": 8640,
+      "lookahead_checks_passed": true,
+      "pnl_attribution": {
+        "blocks_attributed": 8640,
+        "baseline_discom_invoice_lakhs": 804.281,
+        "simulated_expected_cost_lakhs": 714.473,
+        "forecast_error_cost_lakhs": -2.567,
+        "volume_variance_cost_lakhs": 0.017,
+        "dsm_deviation_penalty_lakhs": 0.113,
+        "realized_total_invoice_lakhs": 712.035,
+        "net_realized_savings_vs_discom_lakhs": 92.246,
+        "realized_savings_pct": 11.47,
+        "accounting_identity_residual_rs": 1e-08
+      }
+    },
+    "audit_table_counts": {
+      "tariff_versions": 1,
+      "daily_forecasts": 8736,
+      "submitted_bids": 8640,
+      "clearing_outcomes": 8640,
+      "dag_task_runs": 182,
+      "drift_snapshots": 14
+    },
+    "parquet_files": [
+      "tariff_versions",
+      "daily_forecasts",
+      "submitted_bids",
+      "clearing_outcomes",
+      "dag_task_runs",
+      "drift_snapshots"
     ]
   }
 }

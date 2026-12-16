@@ -151,6 +151,11 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
       <div class="kpi-value blue" id="kpiAlpha">+₹14.67 L / mo</div>
       <div class="kpi-sub" id="kpiMix">Optimal Mix: 52.4% DAM • 17.9% RTM • 29.6% DISCOM</div>
     </div>
+    <div class="card" id="tier4Card" style="display:none;">
+      <div class="kpi-label">Tier 4 Shadow Audit & Drift</div>
+      <div class="kpi-value amber" id="kpiDriftMae">--</div>
+      <div class="kpi-sub" id="kpiAuditSub">--</div>
+    </div>
   </div>
 
   <div class="charts-grid">
@@ -297,6 +302,14 @@ def generate_html_dashboard(results: Dict[str, Any], output_html_path: str) -> s
 
     renderScenario('66kV_Standard_OA');
     initHourlyChartAndTable();
+    if (DATA.tier4_ops && DATA.tier4_ops.latest_drift) {{
+      const d = DATA.tier4_ops.latest_drift;
+      const p = DATA.tier4_ops.pnl_attribution || {{}};
+      document.getElementById('tier4Card').style.display = 'block';
+      document.getElementById('kpiDriftMae').textContent = `7d MAE: ₹${{d.rolling_7d_dam_mae.toFixed(2)}}`;
+      document.getElementById('kpiAuditSub').textContent =
+        `Cov80: ${{(d.cov80_empirical*100).toFixed(1)}}% • Realized Saved: ₹${{(p.net_realized_savings_vs_discom_lakhs || 0).toFixed(1)}} L`;
+    }}
   </script>
 </body>
 </html>

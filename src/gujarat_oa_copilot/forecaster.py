@@ -195,6 +195,8 @@ class IEXPriceForecaster:
         self.active_dam_features: List[str] = []
         self.active_rtm_features: List[str] = []
         self.has_gdam: bool = False
+        self.dam_prob_forecaster: Any = None
+        self.gdam_prob_forecaster: Any = None
 
     def _init_models(self, cfg: Dict[str, Any]) -> None:
         """Instantiates fresh XGBRegressor objects for Stage A quantiles and Stage B RTM."""
@@ -656,6 +658,7 @@ class IEXPriceForecaster:
                 **pp,
             )
             dam_prob.fit(train_df, self.active_stage_a_features)
+            self.dam_prob_forecaster = dam_prob
             dam_preds = dam_prob.predict(test_df, y_true=test_df["DAM_MCP"], rolling=True)
             for col in dam_preds.columns:
                 test_df[col] = dam_preds[col].to_numpy()
@@ -669,6 +672,7 @@ class IEXPriceForecaster:
                     **pp,
                 )
                 gdam_prob.fit(train_df, self.active_stage_a_features)
+                self.gdam_prob_forecaster = gdam_prob
                 gdam_preds = gdam_prob.predict(test_df, y_true=test_df["GDAM_MCP"], rolling=True)
                 for col in gdam_preds.columns:
                     test_df[col] = gdam_preds[col].to_numpy()

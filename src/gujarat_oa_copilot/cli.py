@@ -15,15 +15,20 @@ Orchestrates the complete Tier 1 + Tier 2 pipeline:
 import argparse
 import json
 import os
+import pandas as pd
 from .ablation import run_seasonal_ablation_gate
+from .audit_store import AuditStore
 from .calendar_features import IndianHolidayCalendar
-from .config import ConsumerProfile, GERCConfig, OAMode
+from .config import ConsumerProfile, GERCConfig, OAMode, get_gerc_tariff_order
 from .dashboard import generate_html_dashboard
 from .data_loader import load_iex_dataset
 from .forecaster import IEXPriceForecaster
 from .fuel_proxy import FuelMarginalCostProxy
+from .monitoring import DriftAndPnLMonitor
 from .optimizer import GujaratOABiddingSimulator
+from .orchestrator import TradingDAGOrchestrator
 from .scrapers import GridIndiaScraper, IEXMarketSnapshotScraper
+from .shadow_replay import ShadowTradingReplayHarness
 from .weather import GujaratWeatherClient
 
 
@@ -89,6 +94,29 @@ def parse_args() -> argparse.Namespace:
         help="Disable Tier 3 OOF-stacked LightGBM + rolling CQR + spike hurdle (use XGBoost quantiles only).",
     )
     parser.add_argument(
+        "--tariff-year",
+        type=str,
+        default="FY2025-26",
+        help="Pinned GERC tariff order fiscal year (FY2024-25, FY2025-26, FY2026-27).",
+    )
+    parser.add_argument(
+        "--replay-days",
+        type=int,
+        default=0,
+        help="Run strict chronological Tier 4 shadow-trading replay for N days (e.g. 90).",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Launch the FastAPI + Uvicorn production audit & bidding API server after pipeline run.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="HTTP port when --serve is enabled (default: 8000).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=str,
         default="outputs",
@@ -134,7 +162,7 @@ def main() -> None:
     use_live = not args.no_live_weather
 
     print("=" * 80)
-    print(" GUJARAT OPEN ACCESS (GERC) + IEX AI BIDDING CO-PILOT (TIER 2 EXOGENOUS) ")
+    print(" GUJARAT OPEN ACCESS (GERC) + IEX AI BIDDING CO-PILOT (v4.0 PRODUCTION) ")
     print("=" * 80)
 
     print("\n[1/6] Loading & reindexing 15-minute IEX DAM, GDAM, and RTM records...")
@@ -225,7 +253,7 @@ def main() -> None:
             )
 
     print("\n[5/6] Simulating Gujarat (GERC) Open Access bidding & load shifting...")
-    gerc = GERCConfig()
+    gerc = get_gerc_tariff_order(args.tariff_year)
     consumer = ConsumerProfile(base_load_mw=args.base_load_mw, flex_load_mw=args.flex_load_mw)
     simulator = GujaratOABiddingSimulator(gerc_config=gerc, consumer=consumer)
 
@@ -236,6 +264,11 @@ def main() -> None:
             "flex_load_mw": consumer.flex_load_mw,
             "total_avg_load_mw": consumer.total_avg_load_mw,
         },
+        "tariff_order": {
+            "fiscal_year": args.tariff_year,
+            "tariff_version": gerc.tariff_version,
+            "tariff_hash": gerc.tariff_hash(),
+        },
         "weather_metadata": weather_meta,
         "exogenous_metadata": exog_meta["feed_contracts"],
         "ablation_summary": ablation_summary,
@@ -243,6 +276,7 @@ def main() -> None:
         "scenarios": {},
     }
 
+    ehv_sim_df = None
     for mode in [
         OAMode.EHV_66KV_STANDARD,
         OAMode.HT_11_33KV_STANDARD,
@@ -286,19 +320,117 @@ def main() -> None:
         )
 
         if mode == OAMode.EHV_66KV_STANDARD:
+            ehv_sim_df = sim_df
             results["demo_day"] = simulator.extract_hourly_demo_day(sim_df, target_date=args.demo_date)
+
+    # Tier 4 Production Audit Store, Bid Sheet Export, Drift Snapshot & Optional Shadow Replay
+    audit_db_path = os.path.join(args.output_dir, "audit_trail.duckdb")
+    audit_store = AuditStore(audit_db_path)
+    orchestrator = TradingDAGOrchestrator(
+        forecaster=forecaster,
+        gerc_config=gerc,
+        consumer=consumer,
+        audit_store=audit_store,
+        prob_forecaster_dam=forecaster.dam_prob_forecaster,
+        prob_forecaster_gdam=forecaster.gdam_prob_forecaster,
+        output_dir=args.output_dir,
+    )
+    monitor = DriftAndPnLMonitor()
+
+    # Export demo-day 96-block IEX Bid Sheet, Plant Schedule & SLDC Confirmation
+    demo_target = results["demo_day"]["date"]
+    demo_win = df_all[
+        (pd.to_datetime(df_all["Date"]) >= pd.Timestamp(demo_target) - pd.Timedelta(days=12))
+        & (pd.to_datetime(df_all["Date"]) <= pd.Timestamp(demo_target))
+    ].copy()
+    demo_stage_a = orchestrator.task_1015_stage_a_bid_and_milp(
+        demo_win, delivery_date=demo_target, mode=OAMode.EHV_66KV_STANDARD
+    )
+    demo_conf = orchestrator.task_1500_sldc_schedule_confirmation(demo_win, stage_a_result=demo_stage_a)
+
+    # Compute rolling 7-day drift + P&L attribution across backtest
+    ref_train_df = df_all[pd.to_datetime(df_all["Date"]) < pd.Timestamp(args.split_date)]
+    latest_drift = monitor.compute_drift_snapshot(ehv_sim_df, reference_df=ref_train_df)
+    _, pnl_attr = monitor.attribute_pnl(ehv_sim_df, dsm_base_rate_rs_kwh=gerc.dsm_risk_rs_per_kwh)
+    audit_store.record_drift_snapshot(demo_stage_a["run_id"], latest_drift)
+
+    replay_summary = None
+    if args.replay_days > 0:
+        print(f"\n[5B/6] Running Tier 4 Chronological Shadow-Trading Replay ({args.replay_days} days)...")
+        harness = ShadowTradingReplayHarness(
+            forecaster=forecaster,
+            gerc_config=gerc,
+            consumer=consumer,
+            audit_store=audit_store,
+            prob_dam=forecaster.dam_prob_forecaster,
+            prob_gdam=forecaster.gdam_prob_forecaster,
+            monitor=monitor,
+        )
+        rep = harness.run_replay(
+            df_all,
+            start_date=args.split_date,
+            num_days=args.replay_days,
+            mode=OAMode.EHV_66KV_STANDARD,
+            reference_train_df=ref_train_df,
+        )
+        replay_summary = {
+            "days_replayed": rep["days_replayed"],
+            "blocks_replayed": rep["blocks_replayed"],
+            "lookahead_checks_passed": rep["lookahead_checks_passed"],
+            "pnl_attribution": rep["pnl_attribution"],
+        }
+        print(
+            f"      Shadow Replay   : {rep['days_replayed']} days ({rep['blocks_replayed']} blocks) | "
+            f"LookaheadClean={rep['lookahead_checks_passed']} | "
+            f"Realized Invoice=₹{rep['pnl_attribution']['realized_total_invoice_lakhs']:.2f} L "
+            f"(Saved ₹{rep['pnl_attribution']['net_realized_savings_vs_discom_lakhs']:.2f} L vs DISCOM)"
+        )
+
+    parquet_dir = os.path.join(args.output_dir, "audit_parquet")
+    parquet_files = audit_store.export_parquet_archive(parquet_dir)
+
+    results["tier4_ops"] = {
+        "tariff_version": gerc.tariff_version,
+        "tariff_hash": gerc.tariff_hash(),
+        "demo_bid_exports": demo_stage_a["exported_files"],
+        "demo_sldc_confirmation": demo_conf["sldc_confirmation"],
+        "latest_drift": latest_drift,
+        "pnl_attribution": pnl_attr,
+        "shadow_replay": replay_summary,
+        "audit_table_counts": audit_store.summary_counts(),
+        "parquet_files": list(parquet_files.keys()),
+    }
 
     json_path = os.path.join(args.output_dir, "gujarat_simulation_results.json")
     html_path = os.path.join(args.output_dir, "gujarat_oa_dashboard.html")
 
-    print("\n[6/6] Exporting JSON report and interactive HTML dashboard...")
+    print("\n[6/6] Exporting JSON report, DuckDB/Parquet audit trail, and HTML dashboard...")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
     generate_html_dashboard(results, html_path)
 
     print(f"      JSON Results   : {os.path.abspath(json_path)}")
     print(f"      HTML Dashboard : {os.path.abspath(html_path)}")
+    print(f"      Audit DuckDB   : {os.path.abspath(audit_db_path)} ({audit_store.summary_counts()})")
+    print(f"      7d Drift Alert : {latest_drift['alert_triggered']} ({latest_drift['notes']})")
     print("=" * 80)
+
+    if args.serve:
+        import uvicorn
+        from .api import create_app
+
+        app = create_app(
+            audit_store=audit_store,
+            orchestrator=orchestrator,
+            gerc_config=gerc,
+            consumer=consumer,
+            enriched_market_df=df_all,
+            dashboard_html_path=html_path,
+        )
+        print(f"Starting FastAPI server on http://0.0.0.0:{args.port} ...")
+        uvicorn.run(app, host="0.0.0.0", port=args.port)
+    else:
+        audit_store.close()
 
 
 if __name__ == "__main__":

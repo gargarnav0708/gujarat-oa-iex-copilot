@@ -1,0 +1,11 @@
+{
+  "run_id": "run_ca70d0086c",
+  "delivery_date": "2025-07-20",
+  "oa_mode": "66kV_Standard_OA",
+  "market": "DAM",
+  "confirmed_at_ist": "2025-07-19 15:00:00",
+  "total_scheduled_mwh": 120.0,
+  "da_cleared_mwh": 61.75,
+  "residual_rtm_or_discom_mwh": 58.25,
+  "blocks_cleared_count": 48
+}

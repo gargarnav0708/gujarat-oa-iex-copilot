@@ -53,6 +53,11 @@ Real IEX electricity trading runs on two distinct causal decision horizons. Mixi
 | [`src/gujarat_oa_copilot/optimizer.py`](src/gujarat_oa_copilot/optimizer.py) | Compares 4 procurement strategies (`100% DISCOM`, `Naive Fixed Cap`, `AI 3-Step Ladder + CVaR`, `AI 3-Step Ladder + MILP Shift`) activating `GDAM_MCP` for Green/Captive OA and computing monthly demand charges + DSM deviation risk. |
 | [`src/gujarat_oa_copilot/probabilistic.py`](src/gujarat_oa_copilot/probabilistic.py) | Tier 3 probabilistic engine: residual target (`y - RollMedian7d_Block`), expanding-window OOF Level-1 `RidgeLevel1` + `TorchLSTMLevel1` (`Level1Model` adapter protocol), LightGBM 5-quantile regression (`P10..P90`), causal rolling 30-day Split-Conformal CQR (cutoff `D-2`), monotone sorting, and `SpikeRegimeModel` (`> ₹8/kWh` hurdle). |
 | [`src/gujarat_oa_copilot/milp_optimizer.py`](src/gujarat_oa_copilot/milp_optimizer.py) | Discrete 5-scenario CVaR holdback optimizer (verified against Rockafellar-Uryasev LP), 3-step `0.1 MW` IEX bid ladder (`>= 1.0 MW` OA min), and HiGHS `MILPLoadShifter` enforcing daily energy conservation, `min_up_blocks`, ramp rates, max daily starts, Contract Demand cap, 85% billing ratchet, and DSM risk. |
+| [`src/gujarat_oa_copilot/orchestrator.py`](src/gujarat_oa_copilot/orchestrator.py) | Tier 4 IST (`Asia/Kolkata`) 4-stage DAG orchestrator (`09:30` D-1 ingestion, `10:15` Stage A + MILP 96-block Bid Sheet & Plant Schedule exporter, `15:00` DAM clearing & SLDC confirmation, and `*/30` Stage B RTM session runner) with `mask_market_data_as_of` causal publication gating and chaos fallbacks. |
+| [`src/gujarat_oa_copilot/monitoring.py`](src/gujarat_oa_copilot/monitoring.py) | MLOps drift & P&L engine: rolling 7-day DAM MAE, W2 congestion frequency, CQR 50%/80% coverage drift, covariate PSI (`compute_psi`), and exact realized vs. simulated P&L attribution separating price forecast error cost from physical load-deviation DSM penalties. |
+| [`src/gujarat_oa_copilot/audit_store.py`](src/gujarat_oa_copilot/audit_store.py) | Thread-safe DuckDB + Apache Parquet regulatory ledger (`tariff_versions`, `daily_forecasts`, `submitted_bids`, `clearing_outcomes`, `dag_task_runs`, `drift_snapshots`) with SHA-256 tariff hashing and operator pre-gate-closure sign-off stamps. |
+| [`src/gujarat_oa_copilot/shadow_replay.py`](src/gujarat_oa_copilot/shadow_replay.py) | 90-day strict chronological shadow-trading replay harness stepping day-by-day and session-by-session while verifying zero future data exposure and exact physical invoice reconciliation. |
+| [`src/gujarat_oa_copilot/api.py`](src/gujarat_oa_copilot/api.py) | Production FastAPI REST service (`/health`, `/tariffs`, `/dag/schedule`, `/dag/run-day`, `/bids/{date}`, `/bids/{date}/signoff`, `/audit/ledger`, `/audit/export-parquet`, `/monitoring/drift`, `/dashboard`). |
 | [`src/gujarat_oa_copilot/ablation.py`](src/gujarat_oa_copilot/ablation.py) | 3-season CI ablation benchmark (**Winter**, **Summer**, **Monsoon**) gating feature tiers by out-of-sample Pinball Loss and MAE. |
 | [`src/gujarat_oa_copilot/dashboard.py`](src/gujarat_oa_copilot/dashboard.py) | Exports an interactive self-contained Chart.js dashboard (`outputs/gujarat_oa_dashboard.html`) and JSON telemetry (`outputs/gujarat_simulation_results.json`). |
 
@@ -110,6 +115,38 @@ For a **5 MW C&I Plant in Gujarat** (`4 MW` base + `1 MW` flexible shiftable loa
 
 ---
 
+## Tier 4: Production Architecture, MLOps Drift, Audit Trail & FastAPI Service
+
+### 1. Scheduled IST (`Asia/Kolkata`) Operational DAG (`orchestrator.py`)
+* **`09:30 IST` (`30 9 * * *`)** — `task_0930_ingest_d_minus_1`: Masks unpublished future prices (`mask_market_data_as_of`), ingests D-1 morning NWP weather, Grid-India outages, W2 snapshot, holiday calendar, and fuel proxies; survives upstream timeouts via offline fallbacks.
+* **`10:15 IST` (`15 10 * * *`)** — `task_1015_stage_a_bid_and_milp`: Runs Stage A CQR quantiles + CVaR 3-step ladder + HiGHS MILP shift schedule, exporting **96-block IEX Bid Sheets (`CSV`/`JSON`)** and **Plant Shift Schedules (`CSV`)** under `outputs/bid_sheets/` ahead of `12:00 IST` gate closure. Falls back gracefully to DISCOM-protected flat schedules if MILP constraints are infeasible.
+* **`15:00 IST` (`0 15 * * *`)** — `task_1500_sldc_schedule_confirmation`: Ingests cleared DAM/GDAM prices (keeping D-day RTM masked) and exports **SLDC/GETCO Standing Clearance Schedule Confirmation (`JSON`)**.
+* **`Every 30 mins` (`*/30 * * * *`)** — `task_intraday_rtm_session`: Runs Stage B intraday RTM model across IEX's 48 two-block sessions at `T - 90 mins` gate closure.
+
+### 2. Measured 90-Day Shadow-Trading Replay & Drift Monitoring (`--replay-days 90`)
+Replaying **90 consecutive days** (`2025-06-01` to `2025-08-29`, `8,640` 15-minute blocks, `66kV_Standard_OA`, `0.08 MW` physical meter deviation noise) with strict block-by-block causal clock masking (`LookaheadClean = True`):
+
+* **100% DISCOM Baseline Invoice:** `₹804.281 Lakhs`
+* **Ex-Ante Simulated Expected Cost:** `₹714.473 Lakhs`
+* **Price Forecast Error Variance:** `-₹2.567 Lakhs` *(realized clearing slightly lower than risk-adjusted expectation)*
+* **Unscheduled Volume Variance Energy Cost:** `+₹0.017 Lakhs`
+* **Tiered CERC/GERC DSM Deviation Penalty:** `+₹0.113 Lakhs`
+* **Ex-Post Realized Total Invoice:** **`₹712.035 Lakhs`** (`Accounting Identity Residual = 1e-8 Rs.`)
+* **Net Realized Shadow P&L Savings vs. DISCOM:** **`₹92.246 Lakhs` (`11.47%` net realized savings)**
+* **Latest 7-Day Rolling Drift Snapshot (`2025-09-29`, `672` blocks):** `7d DAM MAE = ₹0.6001/kWh`, `W2 Congestion Freq = 9.82%`, `Cov50 = 53.12%` (`+3.12%` drift), **`Cov80 = 80.51%` (`+0.51%` drift)**, `Max PSI = 2.2915` (`National_Weighted_CDH_Index` late-monsoon seasonal shift flagged automatically while rolling CQR maintained 80.5% empirical coverage).
+* **Pinned GERC Tariff Order Registry (`config.py`):** Versioned SHA-256 hashed tariff fixtures for **`FY2024-25`**, **`FY2025-26`** (`545cf883fc4b`), and **`FY2026-27`**.
+
+### 3. FastAPI Production Server (`api.py`)
+Launch the live REST API & interactive dashboard via `--serve` or `uvicorn`:
+```bash
+python3 run_demo.py --no-live-weather --replay-days 90 --serve --port 8000
+# Or directly via Uvicorn:
+PYTHONPATH=src uvicorn gujarat_oa_copilot.api:app --host 0.0.0.0 --port 8000
+```
+Key endpoints: `GET /health`, `GET /tariffs`, `GET /dag/schedule`, `POST /dag/run-day`, `GET /bids/{date}?format=csv|json`, `POST /bids/{date}/signoff`, `GET /audit/ledger`, `POST /audit/export-parquet`, `GET /monitoring/drift`, and `GET /dashboard`.
+
+---
+
 ## Repository Structure
 
 ```text
@@ -124,27 +161,34 @@ gujarat-oa-iex-copilot/
 ├── notebooks/
 │   └── 01_Prophet_LSTM_XGBoost_Weather_Experiments.ipynb
 ├── outputs/
-│   ├── gujarat_oa_dashboard.html            # Interactive Chart.js dashboard
-│   ├── gujarat_simulation_results.json      # Structured ML metrics, contracts & scenario KPIs
-│   └── seasonal_ablation_results.csv        # Generated when running with --ablate
+│   ├── bid_sheets/                          # Exported 96-block IEX Bid Sheets, Plant Schedules & SLDC JSON
+│   ├── gujarat_oa_dashboard.html            # Interactive Chart.js procurement & Tier 4 drift dashboard
+│   ├── gujarat_simulation_results.json      # Complete ML, MILP, P&L attribution, drift & audit telemetry
+│   └── seasonal_ablation_results.csv        # 3-season Tier 2 feature ablation matrix
 ├── src/gujarat_oa_copilot/
 │   ├── __init__.py
 │   ├── ablation.py                          # 3-season Pinball Loss & MAE CI ablation gate
+│   ├── api.py                               # FastAPI production backend & operator sign-off service
+│   ├── audit_store.py                       # Thread-safe DuckDB + Apache Parquet regulatory audit store
 │   ├── calendar_features.py                 # Indian national & Gujarat GIDC holiday calendar
-│   ├── cli.py                               # End-to-end CLI orchestrator
-│   ├── config.py                            # GERC HTP-I tariff, losses, CSS/AS & breakeven solver
+│   ├── cli.py                               # End-to-end CLI, replay & server orchestrator
+│   ├── config.py                            # Versioned GERC tariff orders (FY24-27), losses & breakeven solver
 │   ├── dashboard.py                         # Self-contained HTML/Chart.js report builder
-│   ├── data_loader.py                       # Continuous 15-minute calendar grid loader
-│   ├── forecaster.py                        # Stage A/B causal multi-quantile XGBoost forecaster
+│   ├── data_loader.py                       # Chaos-resilient continuous 15-minute calendar grid loader
+│   ├── forecaster.py                        # Stage A/B causal multi-quantile forecaster
 │   ├── fuel_proxy.py                        # FPPPA, coal & RLNG peaker marginal cost proxy
 │   ├── milp_optimizer.py                    # CVaR holdback LP/grid, 3-step ladder & HiGHS MILP shifter
+│   ├── monitoring.py                        # Rolling 7d drift (MAE, CQR, PSI) & P&L attribution engine
 │   ├── optimizer.py                         # 4-strategy OA bidding & MILP load-shifting simulator
+│   ├── orchestrator.py                      # IST 4-stage DAG orchestrator & bid/SLDC exporter
 │   ├── probabilistic.py                     # OOF Ridge+LSTM stacker, LightGBM quantiles, CQR & spike hurdle
 │   ├── scrapers.py                          # Grid-India & IEX W2 ACP scrapers + schema contracts
+│   ├── shadow_replay.py                     # 90-day strict chronological shadow-trading replay harness
 │   └── weather.py                           # Multi-node NWP (Previous Runs API) & physics features
 └── tests/
     ├── test_copilot.py                      # 15 Tier 1/2 unit, zero-lookahead, contract & ablation tests
-    └── test_tier3.py                        # 10 Tier 3 CQR calibration, OOF leakage, CVaR & MILP tests
+    ├── test_tier3.py                        # 10 Tier 3 CQR calibration, OOF leakage, CVaR & MILP tests
+    └── test_tier4.py                        # 7 Tier 4 tariff regression, chaos, 90d replay & FastAPI tests
 ```
 
 ---
@@ -159,14 +203,14 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### 2. Run the End-to-End Pipeline
+### 2. Run the End-to-End Pipeline & 90-Day Shadow Replay
 
 ```bash
-# Offline/cached fast run (uses cached weather + deterministic fallbacks)
-python3 run_demo.py --no-live-weather
+# Fast cached run + 90-day chronological shadow-trading replay + DuckDB/Parquet audit export
+python3 run_demo.py --no-live-weather --replay-days 90
 
-# Full run with live Open-Meteo NWP / portal probes + 3-season ablation gate + hyperparameter tuning
-python3 run_demo.py --ablate --tune --tune-trials 10 --output-dir outputs
+# Run with specific GERC fiscal-year tariff order, 3-season ablation gate, and hyperparameter tuning
+python3 run_demo.py --tariff-year FY2026-27 --ablate --tune --tune-trials 10 --output-dir outputs
 ```
 
 ### 3. Run the Verification & Causal Contract Test Suite
@@ -175,8 +219,8 @@ python3 run_demo.py --ablate --tune --tune-trials 10 --output-dir outputs
 python3 -m unittest discover -s tests -v
 ```
 
-The test suite (`25` tests total) verifies:
-* **Zero-Lookahead Guarantee:** Shuffling and poisoning future rows (`t+1 ... t+96`) across the full pipeline leaves Stage A & Stage B predictions at `t` bit-for-bit identical; OOF stacker and rolling CQR (`<= D-2`) are strictly causal.
-* **Quantile Calibration, Sharpness & Monotonicity:** Verifies `[P25, P75]` (`50% ± 5%`) and `[P10, P90]` (`80% ± 5%`) empirical coverage across rolling windows, sharpness vs. unconditional intervals, and zero quantile crossings.
-* **CVaR LP & MILP Physics:** Validates grid CVaR against Rockafellar-Uryasev `linprog`, 0.1 MW lot sizes, daily energy conservation, min-up contiguity, ramp limits, Contract Demand caps, and infeasible fallback handling.
-* **Time-Grid Continuity & Scraper Contracts:** Confirms continuous 15-minute reindexing, Stage A/B feature contracts, `MW → GW` / `₹/MWh → ₹/kWh` normalization, and GERC/GDAM regulatory identities.
+The test suite (`32` tests total) verifies:
+* **Zero-Lookahead & 90-Day Chronological Replay:** Shuffling/poisoning future rows (`t+1 ... t+96`), causal OOF stacking, rolling CQR (`<= D-2`), and 90-day block-by-block IST clock masking (`8,640` blocks) with exact physical invoice reconciliation (`residual < 1e-5 Rs.`).
+* **Chaos & Operational Resilience:** Simulates Open-Meteo `ReadTimeout`, corrupted CSV prices/strings, leap-day (`2024-02-29`) & mixed-timezone/DST transitions, and infeasible MILP constraints—confirming safe fallback schedules before `12:00 IST` gate closure.
+* **GERC Tariff Order Regression & FastAPI Audit Trail:** Pins `FY2024-25`, `FY2025-26`, and `FY2026-27` cost-stack fixtures, SHA-256 tariff hashes, DuckDB + Parquet round-trip persistence, drift alerting, and FastAPI operator sign-off workflows.
+* **Quantile Calibration, CVaR LP & MILP Physics:** Validates `[P25, P75]` (`50% ± 5%`) and `[P10, P90]` (`80% ± 5%`) empirical coverage, zero crossings, Rockafellar-Uryasev LP parity, 0.1 MW lots, energy conservation, min-up contiguity, and ramp caps.

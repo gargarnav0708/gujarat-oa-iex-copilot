@@ -5,8 +5,10 @@ GETCO STU transmission charges, Cross-Subsidy Surcharge (CSS), Additional Surcha
 and technical network losses (ISTS, STU, and DISCOM Wheeling).
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
+import hashlib
+import json
 from typing import Dict, Any
 
 
@@ -98,6 +100,16 @@ class GERCConfig:
     holdback_max_frac: float = 0.5            # Maximum fraction of load held back for RTM
     rtm_scenario_vol_mult: float = 1.25       # RTM volatility multiplier relative to DA spread
     spike_threshold_rs_kwh: float = 8.0       # Scarcity spike threshold (Rs./kWh)
+    tariff_version: str = "GERC_HTP_I_FY2025_26"  # Auditable GERC regulatory order identifier
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes all GERC tariff and risk parameters into a dictionary for audit logging."""
+        return asdict(self)
+
+    def tariff_hash(self) -> str:
+        """Computes a deterministic 12-char SHA-256 fingerprint of the regulatory tariff parameters."""
+        canonical = json.dumps(self.to_dict(), sort_keys=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
     def get_discom_variable_tariff(self, hour_float: float) -> float:
         """Returns the effective variable DISCOM energy rate (Rs./kWh) for an hour [0, 24)."""
@@ -170,6 +182,8 @@ class GERCConfig:
         """Returns a dictionary summarizing the regulatory parameters for reporting."""
         loss_factor, fixed_adder = self.get_loss_and_adder(mode)
         return {
+            "tariff_version": self.tariff_version,
+            "tariff_hash": self.tariff_hash(),
             "mode": mode.value if isinstance(mode, OAMode) else str(mode),
             "net_delivery_factor": round(loss_factor, 4),
             "effective_loss_pct": round((1.0 - loss_factor) * 100.0, 2),
@@ -178,3 +192,50 @@ class GERCConfig:
             "breakeven_mcp_normal_rs_kwh": round(self.get_breakeven_mcp(self.get_discom_variable_tariff(1.0), mode), 2),
             "breakeven_mcp_solar_rs_kwh": round(self.get_breakeven_mcp(self.get_discom_variable_tariff(13.0), mode), 2),
         }
+
+
+# Pinned Official / Benchmark GERC Tariff Order Fixtures across Fiscal Years
+GERC_TARIFF_ORDERS: Dict[str, GERCConfig] = {
+    "FY2024-25": GERCConfig(
+        tariff_version="GERC_HTP_I_FY2024_25",
+        discom_base_energy_charge=4.45,
+        discom_fpppa_charge=2.80,
+        tou_peak_surcharge=0.85,
+        tou_solar_rebate=-0.45,
+        ists_loss_pct=0.0325,
+        stu_loss_pct=0.0340,
+        dist_wheeling_loss_11_33kv=0.0760,
+        stu_transmission_charge=0.3850,
+        wheeling_charge_11_33kv=0.5800,
+        cross_subsidy_surcharge=1.7500,
+        additional_surcharge=1.3200,
+        demand_charge_rs_per_kva_month=460.0,
+    ),
+    "FY2025-26": GERCConfig(
+        tariff_version="GERC_HTP_I_FY2025_26",
+    ),
+    "FY2026-27": GERCConfig(
+        tariff_version="GERC_HTP_I_FY2026_27",
+        discom_base_energy_charge=4.50,
+        discom_fpppa_charge=2.90,
+        tou_peak_surcharge=0.90,
+        tou_solar_rebate=-0.50,
+        ists_loss_pct=0.0315,
+        stu_loss_pct=0.0330,
+        dist_wheeling_loss_11_33kv=0.0735,
+        stu_transmission_charge=0.4050,
+        wheeling_charge_11_33kv=0.6200,
+        cross_subsidy_surcharge=1.8200,
+        additional_surcharge=1.3800,
+        demand_charge_rs_per_kva_month=490.0,
+    ),
+}
+
+
+def get_gerc_tariff_order(fiscal_year: str = "FY2025-26") -> GERCConfig:
+    """Retrieves a pinned GERC tariff order configuration by fiscal year key (e.g. 'FY2025-26')."""
+    if fiscal_year not in GERC_TARIFF_ORDERS:
+        raise KeyError(
+            f"Unknown GERC fiscal year '{fiscal_year}'. Available: {sorted(GERC_TARIFF_ORDERS.keys())}"
+        )
+    return GERC_TARIFF_ORDERS[fiscal_year]
